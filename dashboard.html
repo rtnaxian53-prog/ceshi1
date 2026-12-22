@@ -481,12 +481,12 @@
       const s = await res.json();
       if (!s || s.todayUserMsgs === undefined) return;
       latestTok = s;
-      document.getElementById('tokTodayCny').textContent = `约 ¥${Number(s.todayCny || 0).toFixed(2)}`;
-      document.getElementById('tokTodayMeta').textContent = `${s.todayUserMsgs} 次对话 · ${fmtTok(s.todayTotalTok)} Tokens`;
-      document.getElementById('tokMonthCny').textContent = `约 ¥${Number(s.monthCny || 0).toFixed(2)}`;
-      document.getElementById('tokMonthMeta').textContent = `${s.monthUserMsgs || 0} 次对话 · ${fmtTok(s.monthTotalTok)} Tokens`;
-      document.getElementById('tokYearCny').textContent = `约 ¥${Number(s.yearCny || 0).toFixed(2)}`;
-      document.getElementById('tokYearMeta').textContent = `${s.yearUserMsgs || 0} 次对话 · ${fmtTok(s.yearTotalTok)} Tokens`;
+      document.getElementById('tokTodayCny').textContent = `${fmtTok(s.todayTotalTok)}（约 ¥${Number(s.todayCny || 0).toFixed(2)}）`;
+      document.getElementById('tokTodayMeta').textContent = `今日对话 ${s.todayUserMsgs} 次 · 消耗 ${Number(s.todayTotalTok || 0).toLocaleString()} Tokens`;
+      document.getElementById('tokMonthCny').textContent = `${fmtTok(s.monthTotalTok)}（约 ¥${Number(s.monthCny || 0).toFixed(2)}）`;
+      document.getElementById('tokMonthMeta').textContent = `本月对话 ${s.monthUserMsgs || 0} 次 · 消耗 ${Number(s.monthTotalTok || 0).toLocaleString()} Tokens`;
+      document.getElementById('tokYearCny').textContent = `${fmtTok(s.yearTotalTok)}（约 ¥${Number(s.yearCny || 0).toFixed(2)}）`;
+      document.getElementById('tokYearMeta').textContent = `本年对话 ${s.yearUserMsgs || 0} 次 · 消耗 ${Number(s.yearTotalTok || 0).toLocaleString()} Tokens`;
       document.getElementById('tokSub').textContent =
         s.available ? `今日活跃会话 ${s.todayConvs} 个 · 调用 ${s.todayCalls} 次 · 更新 ${s.updatedAt}` : '未检测到本地对话日志目录';
       document.getElementById('tokDetail').innerHTML =

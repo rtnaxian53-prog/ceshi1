@@ -608,7 +608,7 @@ $form.Text = "Net & API Monitor Widget"
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $form.ShowInTaskbar = $false
 $form.TopMost = $widgetPos.topMost
-$form.Size = New-Object System.Drawing.Size(304, 236)
+$form.Size = New-Object System.Drawing.Size(304, 256)
 $form.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
 $form.Opacity = $baseWidgetOpacity
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
@@ -685,10 +685,11 @@ $div2.Size = New-Object System.Drawing.Size(280, 1)
 $div2.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
 
 $wApi  = New-WLabel 12 160 280 20 "API: 点击「面板」添加 Key" $fontMain $clrPurp
-$wTok  = New-WLabel 12 184 280 20 "今日Token: 统计中..." $fontBold $clrOk
-$wProg = New-WLabel 12 208 280 20 "处理进度: 检测中..." $fontBold $clrAccent
+$wTok  = New-WLabel 12 184 280 18 "日: - (¥0) | 月: - (¥0)" $fontBold $clrOk
+$wTok2 = New-WLabel 12 204 280 18 "年: - (¥0) | 对话: 0/0次" $fontMain $clrMuted
+$wProg = New-WLabel 12 226 280 20 "处理进度: 检测中..." $fontBold $clrAccent
 
-$form.Controls.AddRange(@($wDot, $wTitle, $btnPin, $btnWeb, $btnMin, $wIp, $wLoc, $wPurity, $div1, $wGoogle, $wJitter, $div2, $wApi, $wTok, $wProg))
+$form.Controls.AddRange(@($wDot, $wTitle, $btnPin, $btnWeb, $btnMin, $wIp, $wLoc, $wPurity, $div1, $wGoogle, $wJitter, $div2, $wApi, $wTok, $wTok2, $wProg))
 
 $dragState = @{ dragging = $false; offsetX = 0; offsetY = 0 }
 $saveWidgetPos = {
@@ -712,7 +713,7 @@ $onMouseMove = {
 $onMouseUp = {
     if ($dragState.dragging) { $dragState.dragging = $false; & $saveWidgetPos }
 }
-foreach ($ctrl in @($form, $wDot, $wTitle, $wIp, $wLoc, $wPurity, $wGoogle, $wJitter, $wApi, $wTok, $wProg)) {
+foreach ($ctrl in @($form, $wDot, $wTitle, $wIp, $wLoc, $wPurity, $wGoogle, $wJitter, $wApi, $wTok, $wTok2, $wProg)) {
     $ctrl.Add_MouseDown($onMouseDown); $ctrl.Add_MouseMove($onMouseMove); $ctrl.Add_MouseUp($onMouseUp)
 }
 
@@ -1238,7 +1239,13 @@ $pollTimer.Add_Tick({
         try {
             $ts = & $tokenScanBlock $shared.TokenPricing
             $shared.TokenStatsJson = ($ts | ConvertTo-Json -Compress)
-            $wTok.Text = "日 ¥$($ts.todayCny) | 月 ¥$($ts.monthCny) | 年 ¥$($ts.yearCny)"
+            function Fmt-T($v) {
+                if ($v -ge 1000000) { return "$([Math]::Round($v / 1000000.0, 2))M" }
+                if ($v -ge 1000) { return "$([Math]::Round($v / 1000.0, 1))K" }
+                return "$v"
+            }
+            $wTok.Text  = "日:$(Fmt-T $ts.todayTotalTok)(¥$($ts.todayCny)) | 月:$(Fmt-T $ts.monthTotalTok)(¥$($ts.monthCny))"
+            $wTok2.Text = "年:$(Fmt-T $ts.yearTotalTok)(¥$($ts.yearCny)) | 对话:$($ts.todayUserMsgs)/$($ts.monthUserMsgs)次"
         } catch {}
     }
 })
