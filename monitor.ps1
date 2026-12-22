@@ -245,12 +245,16 @@ $ipPurityBlock = {
 $tokenScanBlock = {
     param($Pricing)
     $brainDir = Join-Path $env:USERPROFILE ".gemini\antigravity\brain"
-    $todayStart = (Get-Date).Date
+    $now = Get-Date
+    $todayStart = $now.Date
+    $monthStart = Get-Date -Year $now.Year -Month $now.Month -Day 1 -Hour 0 -Minute 0 -Second 0
+    $yearStart  = Get-Date -Year $now.Year -Month 1 -Day 1 -Hour 0 -Minute 0 -Second 0
+
     $todayConvs = 0; $totalConvs = 0
-    $todayUserMsgs = 0; $todayCalls = 0
-    $todayIn = 0L; $todayCache = 0L; $todayOut = 0L
-    $totalUserMsgs = 0; $totalCalls = 0
-    $totalIn = 0L; $totalCache = 0L; $totalOut = 0L
+    $todayUserMsgs = 0; $todayCalls = 0; $todayIn = 0L; $todayCache = 0L; $todayOut = 0L
+    $monthUserMsgs = 0; $monthCalls = 0; $monthIn = 0L; $monthCache = 0L; $monthOut = 0L
+    $yearUserMsgs  = 0; $yearCalls  = 0; $yearIn  = 0L; $yearCache  = 0L; $yearOut  = 0L
+    $totalUserMsgs = 0; $totalCalls = 0; $totalIn = 0L; $totalCache = 0L; $totalOut = 0L
 
     if (Test-Path $brainDir) {
         $dirs = Get-ChildItem -Path $brainDir -Directory -ErrorAction SilentlyContinue
@@ -264,17 +268,24 @@ $tokenScanBlock = {
                     if ($line -notmatch 'USER_INPUT|input_tokens|output_tokens') { continue }
                     try {
                         $o = $line | ConvertFrom-Json
-                        $isToday = $false
+                        $isToday = $false; $isMonth = $false; $isYear = $false
                         if ($o.created_at) {
-                            if ([DateTime]::Parse($o.created_at).ToLocalTime() -ge $todayStart) { $isToday = $true; $hitToday = $true }
+                            $dt = [DateTime]::Parse($o.created_at).ToLocalTime()
+                            if ($dt -ge $yearStart)  { $isYear = $true }
+                            if ($dt -ge $monthStart) { $isMonth = $true }
+                            if ($dt -ge $todayStart) { $isToday = $true; $hitToday = $true }
                         }
                         if ($o.type -eq "USER_INPUT") {
                             $totalUserMsgs++
+                            if ($isYear)  { $yearUserMsgs++ }
+                            if ($isMonth) { $monthUserMsgs++ }
                             if ($isToday) { $todayUserMsgs++ }
                         }
                         if ($o.input_tokens -or $o.output_tokens) {
                             $inT = [long]$o.input_tokens; $caT = [long]$o.cache_read_tokens; $ouT = [long]$o.output_tokens
                             $totalCalls++; $totalIn += $inT; $totalCache += $caT; $totalOut += $ouT
+                            if ($isYear)  { $yearCalls++;  $yearIn  += $inT; $yearCache  += $caT; $yearOut  += $ouT }
+                            if ($isMonth) { $monthCalls++; $monthIn += $inT; $monthCache += $caT; $monthOut += $ouT }
                             if ($isToday) { $todayCalls++; $todayIn += $inT; $todayCache += $caT; $todayOut += $ouT }
                         }
                     } catch {}
@@ -289,10 +300,10 @@ $tokenScanBlock = {
     $ouRate = if ($Pricing -and $Pricing.outputUsdPerM) { [double]$Pricing.outputUsdPerM } else { 12.0 }
     $fx     = if ($Pricing -and $Pricing.usdToCny) { [double]$Pricing.usdToCny } else { 7.25 }
 
-    $todayUncached = [Math]::Max(0L, $todayIn - $todayCache)
-    $todayCny = [Math]::Round((($todayUncached / 1000000.0) * $inRate + ($todayCache / 1000000.0) * $caRate + ($todayOut / 1000000.0) * $ouRate) * $fx, 2)
-    $totalUncached = [Math]::Max(0L, $totalIn - $totalCache)
-    $totalCny = [Math]::Round((($totalUncached / 1000000.0) * $inRate + ($totalCache / 1000000.0) * $caRate + ($totalOut / 1000000.0) * $ouRate) * $fx, 2)
+    function Calc-Cny($inV, $caV, $ouV) {
+        $unc = [Math]::Max(0L, $inV - $caV)
+        return [Math]::Round((($unc / 1000000.0) * $inRate + ($caV / 1000000.0) * $caRate + ($ouV / 1000000.0) * $ouRate) * $fx, 2)
+    }
 
     return [PSCustomObject]@{
         available     = (Test-Path $brainDir)
@@ -304,10 +315,16 @@ $tokenScanBlock = {
         todayCacheTok = $todayCache
         todayOutTok   = $todayOut
         todayTotalTok = ($todayIn + $todayOut)
-        todayCny      = $todayCny
+        todayCny      = (Calc-Cny $todayIn $todayCache $todayOut)
+        monthUserMsgs = $monthUserMsgs
+        monthTotalTok = ($monthIn + $monthOut)
+        monthCny      = (Calc-Cny $monthIn $monthCache $monthOut)
+        yearUserMsgs  = $yearUserMsgs
+        yearTotalTok  = ($yearIn + $yearOut)
+        yearCny       = (Calc-Cny $yearIn $yearCache $yearOut)
         totalUserMsgs = $totalUserMsgs
         totalTok      = ($totalIn + $totalOut)
-        totalCny      = $totalCny
+        totalCny      = (Calc-Cny $totalIn $totalCache $totalOut)
         inputUsdPerM  = $inRate
         cacheUsdPerM  = $caRate
         outputUsdPerM = $ouRate
@@ -1221,8 +1238,7 @@ $pollTimer.Add_Tick({
         try {
             $ts = & $tokenScanBlock $shared.TokenPricing
             $shared.TokenStatsJson = ($ts | ConvertTo-Json -Compress)
-            $tShort = if ($ts.todayTotalTok -ge 1000000) { "$([Math]::Round($ts.todayTotalTok / 1000000.0, 2))M" } elseif ($ts.todayTotalTok -ge 1000) { "$([Math]::Round($ts.todayTotalTok / 1000.0, 1))K" } else { "$($ts.todayTotalTok)" }
-            $wTok.Text = "今日Token: $($ts.todayUserMsgs)次 · $tShort (约 ¥$($ts.todayCny))"
+            $wTok.Text = "日 ¥$($ts.todayCny) | 月 ¥$($ts.monthCny) | 年 ¥$($ts.yearCny)"
         } catch {}
     }
 })

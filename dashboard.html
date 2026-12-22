@@ -219,25 +219,38 @@
   <!-- MODULE 2: TODAY TOKEN / RMB COST & API MANAGER -->
   <div class="section-label">二、今日 Token 费用折合人民币 & API 余额管理</div>
 
-  <!-- Today Token & RMB Card -->
+  <!-- Today / Month / Year Token & RMB Card -->
   <div class="card" style="margin-bottom:14px;">
-    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;">
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;">
       <div>
         <div style="font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px;">
-          <span>今日 Token 消耗与费用折算（自动读取本地日志）</span>
+          <span>Token 消耗与费用折算（今日 · 本月 · 本年）</span>
           <span id="progCardBadge" class="badge info" style="display:none;">-</span>
         </div>
-        <div style="font-size:12px;color:var(--text-muted);">自动统计本机今日对话次数、实时处理进度与输入/缓存/输出 Token，按参考单价实时折合人民币</div>
+        <div style="font-size:12px;color:var(--text-muted);" id="tokSub">自动统计本机对话次数、实时处理进度与 Token 消耗，按参考单价折合人民币</div>
       </div>
       <button class="btn" onclick="toggleTokForm()">单价/汇率设置</button>
     </div>
-    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:10px;">
-      <div class="big-num" style="color:var(--ok);" id="tokMain">今日 0 次对话 · 0 Tokens（约 ¥0.00）</div>
-      <div style="font-size:13px;color:var(--text-muted);" id="tokSub">-</div>
+    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:8px;">
+      <div style="padding:12px 14px;border-radius:10px;background:var(--bg);border:1px solid var(--border);">
+        <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px;">今日消耗</div>
+        <div style="font-size:22px;font-weight:700;color:var(--ok);" id="tokTodayCny">约 ¥0.00</div>
+        <div style="font-size:12px;color:var(--text-muted);margin-top:4px;" id="tokTodayMeta">0 次对话 · 0 Tokens</div>
+      </div>
+      <div style="padding:12px 14px;border-radius:10px;background:var(--bg);border:1px solid var(--border);">
+        <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px;">本月累计</div>
+        <div style="font-size:22px;font-weight:700;color:var(--accent);" id="tokMonthCny">约 ¥0.00</div>
+        <div style="font-size:12px;color:var(--text-muted);margin-top:4px;" id="tokMonthMeta">0 次对话 · 0 Tokens</div>
+      </div>
+      <div style="padding:12px 14px;border-radius:10px;background:var(--bg);border:1px solid var(--border);">
+        <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px;">本年累计</div>
+        <div style="font-size:22px;font-weight:700;color:var(--purp);" id="tokYearCny">约 ¥0.00</div>
+        <div style="font-size:12px;color:var(--text-muted);margin-top:4px;" id="tokYearMeta">0 次对话 · 0 Tokens</div>
+      </div>
     </div>
-    <div class="meta" style="margin-top:8px;" id="tokDetail">
+    <div class="meta" style="margin-top:6px;" id="tokDetail">
       <span>今日明细: -</span>
-      <span>历史累计: -</span>
+      <span>历史总计: -</span>
     </div>
 
     <div id="tokForm" class="api-form">
@@ -468,13 +481,17 @@
       const s = await res.json();
       if (!s || s.todayUserMsgs === undefined) return;
       latestTok = s;
-      document.getElementById('tokMain').textContent =
-        `今日 ${s.todayUserMsgs} 次对话 · ${fmtTok(s.todayTotalTok)} Tokens（约 ¥${Number(s.todayCny || 0).toFixed(2)}）`;
+      document.getElementById('tokTodayCny').textContent = `约 ¥${Number(s.todayCny || 0).toFixed(2)}`;
+      document.getElementById('tokTodayMeta').textContent = `${s.todayUserMsgs} 次对话 · ${fmtTok(s.todayTotalTok)} Tokens`;
+      document.getElementById('tokMonthCny').textContent = `约 ¥${Number(s.monthCny || 0).toFixed(2)}`;
+      document.getElementById('tokMonthMeta').textContent = `${s.monthUserMsgs || 0} 次对话 · ${fmtTok(s.monthTotalTok)} Tokens`;
+      document.getElementById('tokYearCny').textContent = `约 ¥${Number(s.yearCny || 0).toFixed(2)}`;
+      document.getElementById('tokYearMeta').textContent = `${s.yearUserMsgs || 0} 次对话 · ${fmtTok(s.yearTotalTok)} Tokens`;
       document.getElementById('tokSub').textContent =
-        s.available ? `今日活跃会话 ${s.todayConvs} 个 · 调用 ${s.todayCalls} 次 · 更新 ${s.updatedAt}` : '未检测到本地 Antigravity 日志目录';
+        s.available ? `今日活跃会话 ${s.todayConvs} 个 · 调用 ${s.todayCalls} 次 · 更新 ${s.updatedAt}` : '未检测到本地对话日志目录';
       document.getElementById('tokDetail').innerHTML =
         `<span>今日明细：输入 ${fmtTok(s.todayInTok)} / 缓存 ${fmtTok(s.todayCacheTok)} / 输出 ${fmtTok(s.todayOutTok)}</span>` +
-        `<span>历史累计：${s.totalUserMsgs} 次对话 · ${fmtTok(s.totalTok)} Tokens（约 ¥${Number(s.totalCny || 0).toFixed(2)}）</span>`;
+        `<span>历史总计：${s.totalUserMsgs} 次对话 · ${fmtTok(s.totalTok)} Tokens（约 ¥${Number(s.totalCny || 0).toFixed(2)}）</span>`;
     } catch {}
   }
 
