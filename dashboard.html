@@ -143,8 +143,11 @@
     <!-- IP Purity & Town Location -->
     <div class="card">
       <div class="card-title">
-        <span>出口 IP 纯净性 & 精细地区</span>
-        <span id="purityBadge" class="badge info">检测中</span>
+        <span>出口 IP 纯净性 & 精细地区（xbuding 引擎）</span>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <span id="purityBadge" class="badge info">检测中</span>
+          <a id="xbLink" class="btn" style="padding:2px 7px;font-size:11px;" href="https://ip.xbuding.com/" target="_blank">详细报告 ↗</a>
+        </div>
       </div>
       <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;">
         <div class="big-num" id="exitIp">-</div>
@@ -157,11 +160,11 @@
           <strong id="fullLoc" style="color:var(--accent);">-</strong>
         </div>
         <div class="kv-item">
-          <span>IP 类型 / 属性</span>
+          <span>IP 类型 / 原生判定</span>
           <strong id="ipType">-</strong>
         </div>
         <div class="kv-item">
-          <span>邮编 / 代理标记</span>
+          <span>真人流量比 / 代理标记</span>
           <strong id="zipProxy">-</strong>
         </div>
         <div class="kv-item">
@@ -361,17 +364,20 @@
       pb.textContent = ip.purityLabel || '检测中';
       if (ip.ok) {
         document.getElementById('exitIp').textContent = ip.ip;
+        document.getElementById('xbLink').href = 'https://ip.xbuding.com/ip/' + encodeURIComponent(ip.ip);
         const rs = ip.riskScore >= 0 ? ip.riskScore : 0;
         document.getElementById('riskScoreText').textContent = ip.riskScore >= 0 ? `风险分 ${rs} / 100` : '风险分 -';
         const rb = document.getElementById('riskBar');
         rb.style.width = `${Math.min(100, rs)}%`;
-        rb.style.background = rs >= 66 ? 'var(--err)' : (rs >= 41 ? 'var(--warn)' : 'var(--ok)');
-        document.getElementById('fullLoc').textContent = ip.fullLocation || '-';
-        document.getElementById('ipType').textContent = ip.ipType || '-';
-        document.getElementById('zipProxy').textContent = `${ip.zip || '无邮编'} · ${ip.isProxy ? '已标代理' : '未标代理'}`;
+        rb.style.background = rs >= 66 ? 'var(--err)' : (rs >= 35 ? 'var(--warn)' : 'var(--ok)');
+        document.getElementById('fullLoc').textContent = (ip.fullLocation || '-') + (ip.zip ? ` (${ip.zip})` : '');
+        const nativeTxt = ip.isNative === true ? '原生 IP' : (ip.isNative === false ? '广播 IP' : '');
+        document.getElementById('ipType').textContent = [ip.ipType || '-', nativeTxt].filter(Boolean).join(' · ');
+        const humanTxt = (ip.humanPct !== null && ip.humanPct !== undefined) ? `真人 ${ip.humanPct}%` : '真人比 -';
+        document.getElementById('zipProxy').textContent = `${humanTxt} · ${ip.isProxy ? '已标代理' : '未标代理'}`;
         document.getElementById('isp').textContent = ip.isp || '-';
         document.getElementById('asn').textContent = ip.asn || '-';
-        document.getElementById('ipCheckedAt').textContent = `上次检测: ${ip.checkedAt || '-'}`;
+        document.getElementById('ipCheckedAt').textContent = `数据源: ${ip.riskSource || 'ip.xbuding.com'} · 更新: ${ip.checkedAt || '-'}`;
       }
     } catch {}
   }

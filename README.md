@@ -56,8 +56,8 @@
 1. **代理端口自动发现**
    - 当 `config.json` 中 `proxyPort` 为 `0` 时，启动时用 `TcpClient.BeginConnect`（200ms 超时）依次探测 `7897 / 7890 / 7891 / 10809 / 10808`，命中即自动接入对应本地代理；未命中则自动回退本机直连。
 2. **IP 纯净度双源交叉检测与精细定位**
-   - 第一路调用 `ip-api.com` 获取中文地区信息（包含 `country`、`regionName`、`city`、`district` 区/镇、`zip` 邮编、ASN、ISP 以及 `hosting/proxy/mobile` 标记）。
-   - 第二路调用 `proxycheck.io` 获取 `0~100` 风险评分与详细类型（Residential / Hosting / VPN），两路结果合并分级输出纯净度标签。
+   - 第一路调用 `ip-api.com` 获取出口 IP 与中文精细归属地（`country`、`regionName`、`city`、`district` 区/镇、`zip` 邮编）。
+   - 第二路调用 `ip.xbuding.com` 获取多库聚合风险评分（`0~100`）、原生/广播 IP 判定（`isNative`）、Cloudflare Radar 真人流量占比（`humanPct`）及多源地理校验。
 3. **Google 每秒测速与延迟波动（Jitter）算法**
    - 使用 `HttpWebRequest` 的 `HEAD` 方法请求 `https://www.gstatic.com/generate_204`（官方轻量 204 探针，几乎零流量消耗），配合 `Stopwatch` 精确计时，且采用**非重叠调度**（上一秒请求未结束时自动跳过，避免堆积）。
    - **波动值（Jitter）**采用相邻两次有效延迟差值的绝对平均：

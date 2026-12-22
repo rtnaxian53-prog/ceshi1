@@ -122,10 +122,13 @@ $ipPurityBlock = {
         org          = ""
         asn          = ""
         ipType       = "未知"
+        isNative     = $null
+        humanPct     = $null
         isProxy      = $false
         isHosting    = $false
         isMobile     = $false
         riskScore    = -1
+        riskSource   = "ip.xbuding.com"
         purityLabel  = "检测中"
         purityLevel  = "info"
         checkedAt    = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
@@ -136,7 +139,7 @@ $ipPurityBlock = {
         $r = $null
         try {
             $req = [System.Net.HttpWebRequest]::Create($u)
-            $req.Method = "GET"; $req.Timeout = 7000; $req.UserAgent = "NetApiMonitor/1.0"
+            $req.Method = "GET"; $req.Timeout = 9000; $req.UserAgent = "NetApiMonitor/1.0"
             if ($pUri) { $req.Proxy = New-Object System.Net.WebProxy($pUri) }
             $r = $req.GetResponse()
             $sr = New-Object System.IO.StreamReader($r.GetResponseStream(), [System.Text.Encoding]::UTF8)
@@ -145,6 +148,7 @@ $ipPurityBlock = {
         } finally { if ($r) { $r.Dispose() } }
     }
 
+    # Step 1: Fast exit IP + Chinese district/town & zip from ip-api.com
     try {
         $d1 = Fetch-Json "http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,district,zip,isp,org,as,mobile,proxy,hosting,query&lang=zh-CN" $ProxyUri
         if ($d1 -and $d1.status -eq "success") {
@@ -167,46 +171,62 @@ $ipPurityBlock = {
         $info.error = $_.Exception.Message
     }
 
+    # Step 2: Primary multi-source purity report from ip.xbuding.com
     if ($info.ok -and $info.ip) {
+        $xbOk = $false
         try {
-            $d2 = Fetch-Json "https://proxycheck.io/v2/$($info.ip)?vpn=1&asn=1&risk=1" $ProxyUri
-            $node = $d2.($info.ip)
-            if ($node) {
-                if ($null -ne $node.risk) { $info.riskScore = [int]$node.risk }
-                if ($node.proxy -eq "yes") { $info.isProxy = $true }
-                if ($node.type) { $info.ipType = [string]$node.type }
-                if ([string]::IsNullOrWhiteSpace($info.district) -and $node.city -and $node.city -ne $info.city) {
-                    $info.district = [string]$node.city
+            $xb = Fetch-Json "https://ip.xbuding.com/api/ip/$($info.ip)" $ProxyUri
+            if ($xb -and $xb.ok -and $xb.report) {
+                $rep = $xb.report
+                $xbOk = $true
+                if ($null -ne $rep.riskScore) { $info.riskScore = [int]$rep.riskScore }
+                if ($null -ne $rep.isNative)  { $info.isNative  = [bool]$rep.isNative }
+                if ($rep.botRatio -and $null -ne $rep.botRatio.humanPct) {
+                    $info.humanPct = [Math]::Round([double]$rep.botRatio.humanPct, 1)
                 }
-                if ([string]::IsNullOrWhiteSpace($info.zip) -and $node.postcode) {
-                    $info.zip = [string]$node.postcode
+                if ($rep.asnType) { $info.ipType = [string]$rep.asnType }
+                elseif ($rep.ipType) { $info.ipType = [string]$rep.ipType }
+                if ($rep.isp) { $info.isp = [string]$rep.isp }
+                if ($rep.asn) { $info.asn = [string]$rep.asn }
+                if ($rep.flags) {
+                    if ($rep.flags.proxy -or $rep.flags.vpn -or $rep.flags.tor) { $info.isProxy = $true }
+                    if ($rep.flags.hosting -or $rep.flags.datacenter) { $info.isHosting = $true }
+                }
+                # Extract finer district/city from proxycheck geoSource if ip-api district was empty
+                if ([string]::IsNullOrWhiteSpace($info.district) -and $rep.geoSources) {
+                    $pc = $rep.geoSources | Where-Object { $_.source -eq "proxycheck" } | Select-Object -First 1
+                    if ($pc -and $pc.location) {
+                        $segs = ($pc.location -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+                        if ($segs.Count -ge 3) { $info.district = $segs[$segs.Count - 1] }
+                    }
+                }
+                $rl = [string]$rep.riskLevel
+                if ($rl -eq "high" -or $info.riskScore -ge 66) {
+                    $info.purityLabel = "高风险 (xbuding)"
+                    $info.purityLevel = "err"
+                } elseif ($rl -eq "medium" -or $info.riskScore -ge 35) {
+                    $info.purityLabel = "中等风险 (xbuding)"
+                    $info.purityLevel = "warn"
+                } else {
+                    $info.purityLabel = if ($info.isNative) { "高纯净 · 原生 IP" } else { "低风险 · 较干净" }
+                    $info.purityLevel = "ok"
                 }
             }
         } catch {}
 
-        # Build detailed location string (Country · Region · City · District/Town)
+        # Build detailed location string
         $parts = New-Object System.Collections.Generic.List[string]
         foreach ($seg in @($info.country, $info.region, $info.city, $info.district)) {
             if (-not [string]::IsNullOrWhiteSpace($seg) -and -not $parts.Contains($seg)) { $parts.Add($seg) }
         }
         $info.fullLocation = ($parts -join " · ")
 
-        if ($info.ipType -eq "未知") {
-            $info.ipType = if ($info.isMobile) { "移动网络" } elseif ($info.isHosting) { "机房/数据中心 (Hosting)" } else { "住宅/宽带 (Residential)" }
-        }
-
-        if ($info.isProxy -or ($info.riskScore -ge 66)) {
-            $info.purityLabel = "高风险 / 代理标记"
-            $info.purityLevel = "err"
-        } elseif ($info.riskScore -ge 41) {
-            $info.purityLabel = "中等风险"
-            $info.purityLevel = "warn"
-        } elseif ($info.isHosting) {
-            $info.purityLabel = "较干净（云机房 IP）"
-            $info.purityLevel = "ok"
-        } else {
-            $info.purityLabel = "高纯净（原生/住宅 IP）"
-            $info.purityLevel = "ok"
+        if (-not $xbOk) {
+            $info.riskSource = "ip-api.com (备用)"
+            $info.ipType = if ($info.isMobile) { "移动网络" } elseif ($info.isHosting) { "机房 (Hosting)" } else { "住宅 (Residential)" }
+            if ($info.isProxy) { $info.purityLabel = "高风险 / 代理标记"; $info.purityLevel = "err" }
+            elseif ($info.isHosting) { $info.purityLabel = "较干净（云机房）"; $info.purityLevel = "ok" }
+            else { $info.purityLabel = "高纯净（住宅 IP）"; $info.purityLevel = "ok" }
         }
     }
     return $info
