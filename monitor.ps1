@@ -316,6 +316,42 @@ $tokenScanBlock = {
     }
 }
 
+function Get-LiveAgentProgress {
+    $brainDir = Join-Path $env:USERPROFILE ".gemini\antigravity\brain"
+    if (-not (Test-Path $brainDir)) {
+        return [PSCustomObject]@{ available = $false; state = "none"; label = ""; updatedAt = "" }
+    }
+    try {
+        $latest = Get-ChildItem -Path $brainDir -Filter "transcript.jsonl" -Recurse -Depth 3 -ErrorAction SilentlyContinue |
+                  Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if (-not $latest) {
+            return [PSCustomObject]@{ available = $true; state = "done"; label = "已完成"; updatedAt = "" }
+        }
+        $ageSec = ((Get-Date) - $latest.LastWriteTime).TotalSeconds
+        $tail = Get-Content -Path $latest.FullName -Tail 3 -Encoding UTF8 -ErrorAction SilentlyContinue
+        $lastObj = $null
+        for ($i = @($tail).Count - 1; $i -ge 0; $i--) {
+            if (-not [string]::IsNullOrWhiteSpace($tail[$i])) {
+                try { $lastObj = $tail[$i] | ConvertFrom-Json; break } catch {}
+            }
+        }
+        $isRunning = $false
+        if ($lastObj) {
+            if ($lastObj.status -eq "RUNNING") { $isRunning = $true }
+            elseif ($lastObj.type -in @("USER_INPUT", "GENERIC", "SYSTEM_MESSAGE") -and $ageSec -lt 300) { $isRunning = $true }
+            elseif ($lastObj.type -eq "PLANNER_RESPONSE" -and $lastObj.status -ne "DONE" -and $ageSec -lt 300) { $isRunning = $true }
+        }
+        return [PSCustomObject]@{
+            available = $true
+            state     = if ($isRunning) { "running" } else { "done" }
+            label     = if ($isRunning) { "进行中" } else { "已完成" }
+            updatedAt = $latest.LastWriteTime.ToString("HH:mm:ss")
+        }
+    } catch {
+        return [PSCustomObject]@{ available = $false; state = "none"; label = ""; updatedAt = "" }
+    }
+}
+
 $cfg = Load-Config
 
 if ($Once) {
@@ -346,6 +382,7 @@ $shared = [hashtable]::Synchronized(@{
     ApiEntries        = (Load-ApiEntries)
     TokenPricing      = (Load-TokenPricing)
     TokenStatsJson    = '{}'
+    AgentProgressJson = '{"available":false,"state":"none","label":"","updatedAt":""}'
     TriggerIpRefresh  = $true
     TriggerApiRefresh = $true
     TriggerTokenScan  = $true
@@ -389,7 +426,7 @@ $httpPs = [powershell]::Create()
                 $body = if (Test-Path $DashPath) { Get-Content -Path $DashPath -Raw -Encoding UTF8 } else { "<h1>dashboard.html not found</h1>" }
             }
             elseif ($path -eq "/api/network") {
-                $body = "{`"proxy`":`"$($Shared.ProxyUri)`",`"google`":$($Shared.GoogleSummaryJson),`"ip`":$($Shared.IpPurityJson)}"
+                $body = "{`"proxy`":`"$($Shared.ProxyUri)`",`"google`":$($Shared.GoogleSummaryJson),`"ip`":$($Shared.IpPurityJson),`"progress`":$($Shared.AgentProgressJson)}"
             }
             elseif ($path -eq "/api/ip/refresh" -and $req.HttpMethod -eq "POST") {
                 $Shared.TriggerIpRefresh = $true
@@ -545,7 +582,7 @@ $form.Text = "Net & API Monitor Widget"
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $form.ShowInTaskbar = $false
 $form.TopMost = $widgetPos.topMost
-$form.Size = New-Object System.Drawing.Size(304, 214)
+$form.Size = New-Object System.Drawing.Size(304, 236)
 $form.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
 $form.Opacity = $baseWidgetOpacity
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
@@ -621,10 +658,11 @@ $div2.Location = New-Object System.Drawing.Point(12, 152)
 $div2.Size = New-Object System.Drawing.Size(280, 1)
 $div2.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
 
-$wApi = New-WLabel 12 160 280 20 "API: 点击「面板」添加 Key" $fontMain $clrPurp
-$wTok = New-WLabel 12 184 280 20 "今日Token: 统计中..." $fontBold $clrOk
+$wApi  = New-WLabel 12 160 280 20 "API: 点击「面板」添加 Key" $fontMain $clrPurp
+$wTok  = New-WLabel 12 184 280 20 "今日Token: 统计中..." $fontBold $clrOk
+$wProg = New-WLabel 12 208 280 20 "处理进度: 检测中..." $fontBold $clrAccent
 
-$form.Controls.AddRange(@($wDot, $wTitle, $btnPin, $btnWeb, $btnMin, $wIp, $wLoc, $wPurity, $div1, $wGoogle, $wJitter, $div2, $wApi, $wTok))
+$form.Controls.AddRange(@($wDot, $wTitle, $btnPin, $btnWeb, $btnMin, $wIp, $wLoc, $wPurity, $div1, $wGoogle, $wJitter, $div2, $wApi, $wTok, $wProg))
 
 $dragState = @{ dragging = $false; offsetX = 0; offsetY = 0 }
 $saveWidgetPos = {
@@ -648,7 +686,7 @@ $onMouseMove = {
 $onMouseUp = {
     if ($dragState.dragging) { $dragState.dragging = $false; & $saveWidgetPos }
 }
-foreach ($ctrl in @($form, $wDot, $wTitle, $wIp, $wLoc, $wPurity, $wGoogle, $wJitter, $wApi, $wTok)) {
+foreach ($ctrl in @($form, $wDot, $wTitle, $wIp, $wLoc, $wPurity, $wGoogle, $wJitter, $wApi, $wTok, $wProg)) {
     $ctrl.Add_MouseDown($onMouseDown); $ctrl.Add_MouseMove($onMouseMove); $ctrl.Add_MouseUp($onMouseUp)
 }
 
@@ -658,7 +696,7 @@ $peekForm.Text = "Android Peek"
 $peekForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $peekForm.ShowInTaskbar = $false
 $peekForm.TopMost = $widgetPos.topMost
-$peekForm.Size = New-Object System.Drawing.Size(112, 94)
+$peekForm.Size = New-Object System.Drawing.Size(112, 118)
 $peekKeyColor = [System.Drawing.Color]::FromArgb(1, 2, 3)
 $peekForm.BackColor = $peekKeyColor
 $peekForm.TransparencyKey = $peekKeyColor
@@ -667,18 +705,21 @@ $peekForm.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 $peekForm.Cursor = [System.Windows.Forms.Cursors]::Hand
 
 $peekState = @{
-    Enabled   = $true
-    IsPeeking = $false
-    Side      = "right"
-    IdleSec   = 0
-    StatusClr = [System.Drawing.Color]::FromArgb(61, 220, 132)
-    BadgeTxt  = "..."
-    AnimMode  = "none"
-    AnimStep  = 0
-    AnimTotal = 12
-    TargetX   = 0
-    HiddenX   = 0
-    PeekY     = 0
+    Enabled       = $true
+    IsPeeking     = $false
+    Side          = "right"
+    IdleSec       = 0
+    StatusClr     = [System.Drawing.Color]::FromArgb(61, 220, 132)
+    BadgeTxt      = "..."
+    ProgAvailable = $false
+    ProgState     = "done"
+    ProgDotTick   = 0
+    AnimMode      = "none"
+    AnimStep      = 0
+    AnimTotal     = 12
+    TargetX       = 0
+    HiddenX       = 0
+    PeekY         = 0
 }
 
 $peekForm.Add_Paint({
@@ -726,6 +767,26 @@ $peekForm.Add_Paint({
     $sf.Alignment = [System.Drawing.StringAlignment]::Center
     $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
     $g.DrawString($peekState.BadgeTxt, $fnt, $txtBrush, (New-Object System.Drawing.RectangleF($pillX, $pillY, $pillW, $pillH)), $sf)
+
+    # Progress status pill hanging cleanly right below the Android robot
+    if ($peekState.ProgAvailable) {
+        $pW = 68; $pH = 19
+        $pX = if ($peekState.Side -eq "right") { $s.Width - $pW - 2 } else { 2 }
+        $pY = 95
+        $isRun = ($peekState.ProgState -eq "running")
+        $pClr = if ($isRun) { [System.Drawing.Color]::FromArgb(56, 189, 248) } else { [System.Drawing.Color]::FromArgb(34, 197, 94) }
+        $dots = "." * (($peekState.ProgDotTick % 3) + 1)
+        $pTxt = if ($isRun) { "● 进行中$dots" } else { "✓ 已完成" }
+        $pPen = New-Object System.Drawing.Pen($pClr, 1.2)
+        $pTxtBrush = New-Object System.Drawing.SolidBrush($pClr)
+        $pFnt = New-Object System.Drawing.Font("Microsoft YaHei UI", 7.5, [System.Drawing.FontStyle]::Bold)
+        $g.FillRectangle($pillBg, ($pX + 4), $pY, ($pW - 8), $pH)
+        $g.FillEllipse($pillBg, $pX, $pY, 10, $pH)
+        $g.FillEllipse($pillBg, ($pX + $pW - 10), $pY, 10, $pH)
+        $g.DrawRectangle($pPen, ($pX + 1), ($pY + 1), ($pW - 2), ($pH - 2))
+        $g.DrawString($pTxt, $pFnt, $pTxtBrush, (New-Object System.Drawing.RectangleF($pX, $pY, $pW, $pH)), $sf)
+        $pPen.Dispose(); $pTxtBrush.Dispose(); $pFnt.Dispose()
+    }
 
     $sf.Dispose(); $fnt.Dispose(); $pillBg.Dispose(); $pillPen.Dispose(); $txtBrush.Dispose()
     $bodyBrush.Dispose(); $eyeBrush.Dispose(); $antPen.Dispose()
@@ -859,6 +920,29 @@ $itemExit.Add_Click({
 $gTimer = New-Object System.Windows.Forms.Timer
 $gTimer.Interval = if ($cfg.googleIntervalMs -ge 500) { [int]$cfg.googleIntervalMs } else { 1000 }
 $gTimer.Add_Tick({
+    # 1s live agent progress check
+    try {
+        $pg = Get-LiveAgentProgress
+        $shared.AgentProgressJson = ($pg | ConvertTo-Json -Compress)
+        $peekState.ProgAvailable = [bool]$pg.available
+        $peekState.ProgState = [string]$pg.state
+        $peekState.ProgDotTick++
+        if ($pg.available) {
+            if ($pg.state -eq "running") {
+                $dots = "." * (($peekState.ProgDotTick % 3) + 1)
+                $wProg.Text = "处理进度: ● 进行中$dots ($($pg.updatedAt))"
+                $wProg.ForeColor = $clrAccent
+            } else {
+                $wProg.Text = "处理进度: ✓ 已完成 ($($pg.updatedAt))"
+                $wProg.ForeColor = $clrOk
+            }
+        } else {
+            $wProg.Text = "处理进度: 未检测到本地会话"
+            $wProg.ForeColor = $clrMuted
+        }
+        if ($peekState.IsPeeking) { $peekForm.Invalidate() }
+    } catch {}
+
     if ($peekState.Enabled -and $form.Visible -and -not $peekState.IsPeeking -and -not $dragState.dragging) {
         $mp = [System.Windows.Forms.Control]::MousePosition
         if ($form.Bounds.Contains($mp)) { $peekState.IdleSec = 0 }

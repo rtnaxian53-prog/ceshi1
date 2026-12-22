@@ -126,7 +126,7 @@
     <div class="brand">
       <div id="statusPulse" class="pulse"></div>
       <div>
-        <h1>网络纯净度 & API 费用监控</h1>
+        <h1>网络纯净度 & API 费用监控 <span id="progHeaderBadge" class="badge info" style="margin-left:8px;display:none;">-</span></h1>
         <div class="sub" id="proxyInfo">正在自动识别本地代理端口...</div>
       </div>
     </div>
@@ -223,8 +223,11 @@
   <div class="card" style="margin-bottom:14px;">
     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;">
       <div>
-        <div style="font-size:15px;font-weight:600;">今日 Token 消耗与费用折算（自动读取本地日志）</div>
-        <div style="font-size:12px;color:var(--text-muted);">自动统计本机 Antigravity 今日对话次数与输入/缓存/输出 Token，按参考单价实时折合人民币</div>
+        <div style="font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px;">
+          <span>今日 Token 消耗与费用折算（自动读取本地日志）</span>
+          <span id="progCardBadge" class="badge info" style="display:none;">-</span>
+        </div>
+        <div style="font-size:12px;color:var(--text-muted);">自动统计本机今日对话次数、实时处理进度与输入/缓存/输出 Token，按参考单价实时折合人民币</div>
       </div>
       <button class="btn" onclick="toggleTokForm()">单价/汇率设置</button>
     </div>
@@ -341,6 +344,19 @@
       const data = await res.json();
       document.getElementById('proxyInfo').textContent =
         data.proxy ? `已自动接入本地代理: ${data.proxy}` : '当前为本机直连模式（未检测到本地代理端口）';
+
+      const pg = data.progress;
+      const hb = document.getElementById('progHeaderBadge');
+      const cb = document.getElementById('progCardBadge');
+      if (pg && pg.available) {
+        const isRun = pg.state === 'running';
+        const txt = isRun ? `● 处理中... (${pg.updatedAt || ''})` : `✓ 已完成 (${pg.updatedAt || ''})`;
+        const cls = isRun ? 'badge info' : 'badge ok';
+        hb.style.display = 'inline-block'; hb.className = cls; hb.textContent = txt;
+        cb.style.display = 'inline-block'; cb.className = cls; cb.textContent = txt;
+      } else {
+        hb.style.display = 'none'; cb.style.display = 'none';
+      }
 
       const g = data.google || {};
       const pulse = document.getElementById('statusPulse');
