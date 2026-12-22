@@ -148,7 +148,7 @@ $ipPurityBlock = {
         } finally { if ($r) { $r.Dispose() } }
     }
 
-    # Step 1: Fast exit IP + Chinese district/town & zip from ip-api.com
+    # Step 1: Fast exit IP + Chinese district/town & zip from ip-api.com (with ipify fallback)
     try {
         $d1 = Fetch-Json "http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,district,zip,isp,org,as,mobile,proxy,hosting,query&lang=zh-CN" $ProxyUri
         if ($d1 -and $d1.status -eq "success") {
@@ -171,6 +171,13 @@ $ipPurityBlock = {
         $info.error = $_.Exception.Message
     }
 
+    if (-not $info.ok) {
+        try {
+            $ipf = Fetch-Json "https://api.ipify.org?format=json" $ProxyUri
+            if ($ipf -and $ipf.ip) { $info.ok = $true; $info.ip = [string]$ipf.ip; $info.error = "" }
+        } catch {}
+    }
+
     # Step 2: Primary multi-source purity report from ip.xbuding.com
     if ($info.ok -and $info.ip) {
         $xbOk = $false
@@ -186,6 +193,9 @@ $ipPurityBlock = {
                 }
                 if ($rep.asnType) { $info.ipType = [string]$rep.asnType }
                 elseif ($rep.ipType) { $info.ipType = [string]$rep.ipType }
+                if ([string]::IsNullOrWhiteSpace($info.country) -and $rep.countryName) { $info.country = [string]$rep.countryName }
+                if ([string]::IsNullOrWhiteSpace($info.region) -and $rep.region)       { $info.region  = [string]$rep.region }
+                if ([string]::IsNullOrWhiteSpace($info.city) -and $rep.city)           { $info.city    = [string]$rep.city }
                 if ($rep.isp) { $info.isp = [string]$rep.isp }
                 if ($rep.asn) { $info.asn = [string]$rep.asn }
                 if ($rep.flags) {
@@ -952,11 +962,17 @@ $pollTimer.Add_Tick({
                     $rsTxt = if ($ipObj.riskScore -ge 0) { "风险分 $($ipObj.riskScore)/100" } else { "" }
                     $wPurity.Text = "纯净度: $($ipObj.purityLabel) $rsTxt"
                     $wPurity.ForeColor = if ($ipObj.purityLevel -eq "err") { $clrErr } elseif ($ipObj.purityLevel -eq "warn") { $clrWarn } else { $clrOk }
+                    $st.LastIp = Get-Date
+                } else {
+                    $wIp.Text = "IP: 检测超时，10秒后自动重试..."
+                    $st.LastIp = (Get-Date).AddMinutes(-$ipInt).AddSeconds(10)
                 }
             }
-        } catch {} finally {
+        } catch {
+            $st.LastIp = (Get-Date).AddMinutes(-$ipInt).AddSeconds(10)
+        } finally {
             if ($st.IpJob) { $st.IpJob.Dispose() }
-            $st.IpJob = $null; $st.IpHandle = $null; $st.IpBusy = $false; $st.LastIp = Get-Date
+            $st.IpJob = $null; $st.IpHandle = $null; $st.IpBusy = $false
         }
     }
 
