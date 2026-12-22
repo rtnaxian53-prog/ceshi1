@@ -156,8 +156,12 @@
       <div class="bar-bg"><div id="riskBar" class="bar-fill" style="width:0%;"></div></div>
       <div class="kv-grid">
         <div class="kv-item" style="grid-column:span 2;">
-          <span>精确归属地（国家 · 省/州 · 市 · 区/镇）</span>
-          <strong id="fullLoc" style="color:var(--accent);">-</strong>
+          <span>详细归属地（国家 · 省/州 · 市/区 · 镇/街道 · 道路）</span>
+          <strong id="fullLoc" style="color:var(--accent);font-size:13.5px;">-</strong>
+        </div>
+        <div class="kv-item">
+          <span>坐标 / 邮编 / 时区</span>
+          <strong id="coordInfo">-</strong>
         </div>
         <div class="kv-item">
           <span>IP 类型 / 原生判定</span>
@@ -168,12 +172,8 @@
           <strong id="zipProxy">-</strong>
         </div>
         <div class="kv-item">
-          <span>运营商 (ISP)</span>
+          <span>运营商 / ASN</span>
           <strong id="isp">-</strong>
-        </div>
-        <div class="kv-item">
-          <span>ASN 归属</span>
-          <strong id="asn">-</strong>
         </div>
       </div>
       <div class="meta" style="margin-top:10px;">
@@ -184,7 +184,7 @@
     <!-- Google 1s Real-time Test & Jitter -->
     <div class="card">
       <div class="card-title">
-        <span>Google 每秒实时测试（延迟 & 波动 Jitter）</span>
+        <span>Google 境外版 (www.google.com) 每秒实时测试</span>
         <span id="gBadge" class="badge ok">1s 实时</span>
       </div>
       <div class="grid-4" style="margin-bottom:8px;gap:8px;">
@@ -400,14 +400,15 @@
         const rb = document.getElementById('riskBar');
         rb.style.width = `${Math.min(100, rs)}%`;
         rb.style.background = rs >= 66 ? 'var(--err)' : (rs >= 35 ? 'var(--warn)' : 'var(--ok)');
-        document.getElementById('fullLoc').textContent = (ip.fullLocation || '-') + (ip.zip ? ` (${ip.zip})` : '');
+        document.getElementById('fullLoc').textContent = ip.detailAddress || ip.fullLocation || '-';
+        const coordTxt = (ip.lat !== null && ip.lon !== null) ? `${ip.lat}, ${ip.lon}` : '-';
+        document.getElementById('coordInfo').textContent = [coordTxt, ip.zip ? `邮编 ${ip.zip}` : '', ip.timezone || ''].filter(Boolean).join(' · ');
         const nativeTxt = ip.isNative === true ? '原生 IP' : (ip.isNative === false ? '广播 IP' : '');
         document.getElementById('ipType').textContent = [ip.ipType || '-', nativeTxt].filter(Boolean).join(' · ');
         const humanTxt = (ip.humanPct !== null && ip.humanPct !== undefined) ? `真人 ${ip.humanPct}%` : '真人比 -';
         document.getElementById('zipProxy').textContent = `${humanTxt} · ${ip.isProxy ? '已标代理' : '未标代理'}`;
-        document.getElementById('isp').textContent = ip.isp || '-';
-        document.getElementById('asn').textContent = ip.asn || '-';
-        document.getElementById('ipCheckedAt').textContent = `数据源: ${ip.riskSource || 'ip.xbuding.com'} · 更新: ${ip.checkedAt || '-'}`;
+        document.getElementById('isp').textContent = [ip.isp || '-', ip.asn || ''].filter(Boolean).join(' · ');
+        document.getElementById('ipCheckedAt').textContent = `数据源: ${ip.riskSource || 'ip.xbuding.com'} + OSM · 更新: ${ip.checkedAt || '-'}`;
       }
     } catch {}
   }

@@ -109,30 +109,37 @@ $ipPurityBlock = {
     param($ProxyUri)
     [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
     $info = [PSCustomObject]@{
-        ok           = $false
-        ip           = ""
-        country      = ""
-        countryCode  = ""
-        region       = ""
-        city         = ""
-        district     = ""
-        zip          = ""
-        fullLocation = ""
-        isp          = ""
-        org          = ""
-        asn          = ""
-        ipType       = "未知"
-        isNative     = $null
-        humanPct     = $null
-        isProxy      = $false
-        isHosting    = $false
-        isMobile     = $false
-        riskScore    = -1
-        riskSource   = "ip.xbuding.com"
-        purityLabel  = "检测中"
-        purityLevel  = "info"
-        checkedAt    = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
-        error        = ""
+        ok            = $false
+        ip            = ""
+        country       = ""
+        countryCode   = ""
+        region        = ""
+        city          = ""
+        district      = ""
+        town          = ""
+        road          = ""
+        zip           = ""
+        lat           = $null
+        lon           = $null
+        timezone      = ""
+        rdns          = ""
+        fullLocation  = ""
+        detailAddress = ""
+        isp           = ""
+        org           = ""
+        asn           = ""
+        ipType        = "未知"
+        isNative      = $null
+        humanPct      = $null
+        isProxy       = $false
+        isHosting     = $false
+        isMobile      = $false
+        riskScore     = -1
+        riskSource    = "ip.xbuding.com"
+        purityLabel   = "检测中"
+        purityLevel   = "info"
+        checkedAt     = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        error         = ""
     }
 
     function Fetch-Json($u, $pUri) {
@@ -148,9 +155,9 @@ $ipPurityBlock = {
         } finally { if ($r) { $r.Dispose() } }
     }
 
-    # Step 1: Fast exit IP + Chinese district/town & zip from ip-api.com (with ipify fallback)
+    # Step 1: Fast exit IP + Chinese district/town & coordinates from ip-api.com (with ipify fallback)
     try {
-        $d1 = Fetch-Json "http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,district,zip,isp,org,as,mobile,proxy,hosting,query&lang=zh-CN" $ProxyUri
+        $d1 = Fetch-Json "http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,district,zip,lat,lon,timezone,isp,org,as,mobile,proxy,hosting,query&lang=zh-CN" $ProxyUri
         if ($d1 -and $d1.status -eq "success") {
             $info.ok          = $true
             $info.ip          = [string]$d1.query
@@ -160,6 +167,9 @@ $ipPurityBlock = {
             $info.city        = [string]$d1.city
             $info.district    = [string]$d1.district
             $info.zip         = [string]$d1.zip
+            if ($null -ne $d1.lat) { $info.lat = [Math]::Round([double]$d1.lat, 5) }
+            if ($null -ne $d1.lon) { $info.lon = [Math]::Round([double]$d1.lon, 5) }
+            if ($d1.timezone) { $info.timezone = [string]$d1.timezone }
             $info.isp         = [string]$d1.isp
             $info.org         = [string]$d1.org
             $info.asn         = [string]$d1.as
@@ -196,6 +206,10 @@ $ipPurityBlock = {
                 if ([string]::IsNullOrWhiteSpace($info.country) -and $rep.countryName) { $info.country = [string]$rep.countryName }
                 if ([string]::IsNullOrWhiteSpace($info.region) -and $rep.region)       { $info.region  = [string]$rep.region }
                 if ([string]::IsNullOrWhiteSpace($info.city) -and $rep.city)           { $info.city    = [string]$rep.city }
+                if ($null -ne $rep.lat) { $info.lat = [Math]::Round([double]$rep.lat, 5) }
+                if ($null -ne $rep.lon) { $info.lon = [Math]::Round([double]$rep.lon, 5) }
+                if ($rep.timezone) { $info.timezone = [string]$rep.timezone }
+                if ($rep.rdns)     { $info.rdns     = [string]$rep.rdns }
                 if ($rep.isp) { $info.isp = [string]$rep.isp }
                 if ($rep.asn) { $info.asn = [string]$rep.asn }
                 if ($rep.flags) {
@@ -224,12 +238,38 @@ $ipPurityBlock = {
             }
         } catch {}
 
+        # Step 3: Reverse-geocode (lat, lon) via OSM Nominatim for town/street/postcode detail
+        if ($null -ne $info.lat -and $null -ne $info.lon) {
+            try {
+                $nomUrl = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=$($info.lat)&lon=$($info.lon)&accept-language=zh-CN&zoom=16"
+                $nom = Fetch-Json $nomUrl $ProxyUri
+                if ($nom -and $nom.address) {
+                    $ad = $nom.address
+                    $dParts = New-Object System.Collections.Generic.List[string]
+                    foreach ($seg in @($ad.country, $ad.state, $ad.province, $ad.county, $ad.city, $ad.city_district, $ad.suburb, $ad.town, $ad.village, $ad.quarter, $ad.neighbourhood, $ad.road)) {
+                        $s = [string]$seg
+                        if (-not [string]::IsNullOrWhiteSpace($s)) {
+                            $clean = ($s -split '/')[0].Trim()
+                            if ($clean -and -not $dParts.Contains($clean)) { $dParts.Add($clean) }
+                        }
+                    }
+                    if ($dParts.Count -gt 0) { $info.detailAddress = ($dParts -join " · ") }
+                    if ($ad.postcode -and [string]::IsNullOrWhiteSpace($info.zip)) { $info.zip = [string]$ad.postcode }
+                    if ($ad.town) { $info.town = [string]$ad.town }
+                    elseif ($ad.suburb) { $info.town = [string]$ad.suburb }
+                    elseif ($ad.quarter) { $info.town = [string]$ad.quarter }
+                    if ($ad.road) { $info.road = [string]$ad.road }
+                }
+            } catch {}
+        }
+
         # Build detailed location string
         $parts = New-Object System.Collections.Generic.List[string]
-        foreach ($seg in @($info.country, $info.region, $info.city, $info.district)) {
+        foreach ($seg in @($info.country, $info.region, $info.city, $info.district, $info.town)) {
             if (-not [string]::IsNullOrWhiteSpace($seg) -and -not $parts.Contains($seg)) { $parts.Add($seg) }
         }
         $info.fullLocation = ($parts -join " · ")
+        if ([string]::IsNullOrWhiteSpace($info.detailAddress)) { $info.detailAddress = $info.fullLocation }
 
         if (-not $xbOk) {
             $info.riskSource = "ip-api.com (备用)"
