@@ -731,6 +731,13 @@ $peekForm.Opacity = 0.0
 $peekForm.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 $peekForm.Cursor = [System.Windows.Forms.Cursors]::Hand
 
+# Enable WinForms DoubleBuffered on both forms to eliminate repaint flicker
+$dbProp = [System.Windows.Forms.Control].GetProperty("DoubleBuffered", [System.Reflection.BindingFlags]::Instance -bor [System.Reflection.BindingFlags]::NonPublic)
+if ($dbProp) {
+    $dbProp.SetValue($form, $true, $null)
+    $dbProp.SetValue($peekForm, $true, $null)
+}
+
 $peekState = @{
     Enabled       = $true
     IsPeeking     = $false
@@ -742,6 +749,7 @@ $peekState = @{
     ProgState     = "done"
     ProgCount     = 0
     ProgDotTick   = 0
+    LastRenderSig = ""
     AnimMode      = "none"
     AnimStep      = 0
     AnimTotal     = 12
@@ -752,73 +760,89 @@ $peekState = @{
 
 $peekForm.Add_Paint({
     param($s, $e)
-    $g = $e.Graphics
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::None
-    $g.Clear($peekKeyColor)
+    $bmp = New-Object System.Drawing.Bitmap($s.Width, $s.Height)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::None
+        $g.Clear($peekKeyColor)
 
-    $bodyBrush  = New-Object System.Drawing.SolidBrush($peekState.StatusClr)
-    $eyeBrush   = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
-    $antPen     = New-Object System.Drawing.Pen($peekState.StatusClr, 4)
-    $antPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
-    $antPen.EndCap   = [System.Drawing.Drawing2D.LineCap]::Round
+        $bodyBrush  = New-Object System.Drawing.SolidBrush($peekState.StatusClr)
+        $eyeBrush   = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+        $antPen     = New-Object System.Drawing.Pen($peekState.StatusClr, 4)
+        $antPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+        $antPen.EndCap   = [System.Drawing.Drawing2D.LineCap]::Round
 
-    $saved = $g.Save()
-    if ($peekState.Side -eq "right") {
-        $g.TranslateTransform(76, 48); $g.RotateTransform(-74)
-    } else {
-        $g.TranslateTransform(36, 48); $g.RotateTransform(74)
+        $saved = $g.Save()
+        if ($peekState.Side -eq "right") {
+            $g.TranslateTransform(76, 48); $g.RotateTransform(-74)
+        } else {
+            $g.TranslateTransform(36, 48); $g.RotateTransform(74)
+        }
+
+        $g.DrawLine($antPen, -14, -36, -23, -52)
+        $g.DrawLine($antPen,  14, -36,  23, -52)
+        $g.FillPie($bodyBrush, -28, -42, 56, 54, 180, 180)
+        $g.FillEllipse($eyeBrush, -15, -31, 8, 8)
+        $g.FillEllipse($eyeBrush,   7, -31, 8, 8)
+        $g.FillRectangle($bodyBrush, -28, -11, 56, 46)
+        $g.FillEllipse($bodyBrush, -39, -11, 10, 10); $g.FillRectangle($bodyBrush, -39, -6, 10, 22); $g.FillEllipse($bodyBrush, -39, 11, 10, 10)
+        $g.FillEllipse($bodyBrush,  29, -11, 10, 10); $g.FillRectangle($bodyBrush,  29, -6, 10, 22); $g.FillEllipse($bodyBrush,  29, 11, 10, 10)
+        $g.Restore($saved)
+
+        $pillW = 44; $pillH = 18
+        $pillX = if ($peekState.Side -eq "right") { 67 } else { 1 }
+        $pillY = 41
+        $pillBg   = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(15, 23, 42))
+        $pillPen  = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(241, 245, 249), 1)
+        $txtBrush = New-Object System.Drawing.SolidBrush($peekState.StatusClr)
+        $g.FillRectangle($pillBg, ($pillX + 4), $pillY, ($pillW - 8), $pillH)
+        $g.FillEllipse($pillBg, $pillX, $pillY, 10, $pillH)
+        $g.FillEllipse($pillBg, ($pillX + $pillW - 10), $pillY, 10, $pillH)
+        $g.DrawRectangle($pillPen, ($pillX + 1), ($pillY + 1), ($pillW - 2), ($pillH - 2))
+
+        $fnt = New-Object System.Drawing.Font("Consolas", 7.5, [System.Drawing.FontStyle]::Bold)
+        $sf = New-Object System.Drawing.StringFormat
+        $sf.Alignment = [System.Drawing.StringAlignment]::Center
+        $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
+        $g.DrawString($peekState.BadgeTxt, $fnt, $txtBrush, (New-Object System.Drawing.RectangleF($pillX, $pillY, $pillW, $pillH)), $sf)
+
+        if ($peekState.ProgAvailable) {
+            $pW = 82; $pH = 19
+            $pX = if ($peekState.Side -eq "right") { $s.Width - $pW - 2 } else { 2 }
+            $pY = 95
+            $isRun = ($peekState.ProgState -eq "running")
+            $pClr = if ($isRun) { [System.Drawing.Color]::FromArgb(56, 189, 248) } else { [System.Drawing.Color]::FromArgb(34, 197, 94) }
+            $dots = "." * (($peekState.ProgDotTick % 3) + 1)
+            $pTxt = if ($isRun) { "● $($peekState.ProgCount)个进行中$dots" } else { "✓ 全部完成" }
+            $pPen = New-Object System.Drawing.Pen($pClr, 1.2)
+            $pTxtBrush = New-Object System.Drawing.SolidBrush($pClr)
+            $pFnt = New-Object System.Drawing.Font("Microsoft YaHei UI", 7.5, [System.Drawing.FontStyle]::Bold)
+            $g.FillRectangle($pillBg, ($pX + 4), $pY, ($pW - 8), $pH)
+            $g.FillEllipse($pillBg, $pX, $pY, 10, $pH)
+            $g.FillEllipse($pillBg, ($pX + $pW - 10), $pY, 10, $pH)
+            $g.DrawRectangle($pPen, ($pX + 1), ($pY + 1), ($pW - 2), ($pH - 2))
+            $g.DrawString($pTxt, $pFnt, $pTxtBrush, (New-Object System.Drawing.RectangleF($pX, $pY, $pW, $pH)), $sf)
+            $pPen.Dispose(); $pTxtBrush.Dispose(); $pFnt.Dispose()
+        }
+
+        $sf.Dispose(); $fnt.Dispose(); $pillBg.Dispose(); $pillPen.Dispose(); $txtBrush.Dispose()
+        $bodyBrush.Dispose(); $eyeBrush.Dispose(); $antPen.Dispose()
+        $e.Graphics.DrawImageUnscaled($bmp, 0, 0)
+    } finally {
+        $g.Dispose()
+        $bmp.Dispose()
     }
-
-    $g.DrawLine($antPen, -14, -36, -23, -52)
-    $g.DrawLine($antPen,  14, -36,  23, -52)
-    $g.FillPie($bodyBrush, -28, -42, 56, 54, 180, 180)
-    $g.FillEllipse($eyeBrush, -15, -31, 8, 8)
-    $g.FillEllipse($eyeBrush,   7, -31, 8, 8)
-    $g.FillRectangle($bodyBrush, -28, -11, 56, 46)
-    $g.FillEllipse($bodyBrush, -39, -11, 10, 10); $g.FillRectangle($bodyBrush, -39, -6, 10, 22); $g.FillEllipse($bodyBrush, -39, 11, 10, 10)
-    $g.FillEllipse($bodyBrush,  29, -11, 10, 10); $g.FillRectangle($bodyBrush,  29, -6, 10, 22); $g.FillEllipse($bodyBrush,  29, 11, 10, 10)
-    $g.Restore($saved)
-
-    $pillW = 44; $pillH = 18
-    $pillX = if ($peekState.Side -eq "right") { 67 } else { 1 }
-    $pillY = 41
-    $pillBg   = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(15, 23, 42))
-    $pillPen  = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(241, 245, 249), 1)
-    $txtBrush = New-Object System.Drawing.SolidBrush($peekState.StatusClr)
-    $g.FillRectangle($pillBg, ($pillX + 4), $pillY, ($pillW - 8), $pillH)
-    $g.FillEllipse($pillBg, $pillX, $pillY, 10, $pillH)
-    $g.FillEllipse($pillBg, ($pillX + $pillW - 10), $pillY, 10, $pillH)
-    $g.DrawRectangle($pillPen, ($pillX + 1), ($pillY + 1), ($pillW - 2), ($pillH - 2))
-
-    $fnt = New-Object System.Drawing.Font("Consolas", 7.5, [System.Drawing.FontStyle]::Bold)
-    $sf = New-Object System.Drawing.StringFormat
-    $sf.Alignment = [System.Drawing.StringAlignment]::Center
-    $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
-    $g.DrawString($peekState.BadgeTxt, $fnt, $txtBrush, (New-Object System.Drawing.RectangleF($pillX, $pillY, $pillW, $pillH)), $sf)
-
-    # Progress status pill hanging cleanly right below the Android robot
-    if ($peekState.ProgAvailable) {
-        $pW = 82; $pH = 19
-        $pX = if ($peekState.Side -eq "right") { $s.Width - $pW - 2 } else { 2 }
-        $pY = 95
-        $isRun = ($peekState.ProgState -eq "running")
-        $pClr = if ($isRun) { [System.Drawing.Color]::FromArgb(56, 189, 248) } else { [System.Drawing.Color]::FromArgb(34, 197, 94) }
-        $dots = "." * (($peekState.ProgDotTick % 3) + 1)
-        $pTxt = if ($isRun) { "● $($peekState.ProgCount)个进行中$dots" } else { "✓ 全部完成" }
-        $pPen = New-Object System.Drawing.Pen($pClr, 1.2)
-        $pTxtBrush = New-Object System.Drawing.SolidBrush($pClr)
-        $pFnt = New-Object System.Drawing.Font("Microsoft YaHei UI", 7.5, [System.Drawing.FontStyle]::Bold)
-        $g.FillRectangle($pillBg, ($pX + 4), $pY, ($pW - 8), $pH)
-        $g.FillEllipse($pillBg, $pX, $pY, 10, $pH)
-        $g.FillEllipse($pillBg, ($pX + $pW - 10), $pY, 10, $pH)
-        $g.DrawRectangle($pPen, ($pX + 1), ($pY + 1), ($pW - 2), ($pH - 2))
-        $g.DrawString($pTxt, $pFnt, $pTxtBrush, (New-Object System.Drawing.RectangleF($pX, $pY, $pW, $pH)), $sf)
-        $pPen.Dispose(); $pTxtBrush.Dispose(); $pFnt.Dispose()
-    }
-
-    $sf.Dispose(); $fnt.Dispose(); $pillBg.Dispose(); $pillPen.Dispose(); $txtBrush.Dispose()
-    $bodyBrush.Dispose(); $eyeBrush.Dispose(); $antPen.Dispose()
 })
+
+$requestPeekRedraw = {
+    if (-not $peekState.IsPeeking) { return }
+    $dotKey = if ($peekState.ProgState -eq "running") { ($peekState.ProgDotTick % 3) } else { 0 }
+    $sig = "$($peekState.Side)|$($peekState.StatusClr.ToArgb())|$($peekState.BadgeTxt)|$($peekState.ProgAvailable)|$($peekState.ProgState)|$($peekState.ProgCount)|$dotKey"
+    if ($sig -ne $peekState.LastRenderSig) {
+        $peekState.LastRenderSig = $sig
+        $peekForm.Invalidate($false)
+    }
+}
 
 $animTimer = New-Object System.Windows.Forms.Timer
 $animTimer.Interval = 18
@@ -969,7 +993,7 @@ $gTimer.Add_Tick({
             $wProg.Text = "处理进度: 未检测到本地会话"
             $wProg.ForeColor = $clrMuted
         }
-        if ($peekState.IsPeeking) { $peekForm.Invalidate() }
+        & $requestPeekRedraw
     } catch {}
 
     if ($peekState.Enabled -and $form.Visible -and -not $peekState.IsPeeking -and -not $dragState.dragging) {
@@ -1044,7 +1068,7 @@ $pollTimer.Add_Tick({
 
                 $peekState.StatusClr = if (-not $pt.ok) { $clrErr } elseif ($highLat) { $clrWarn } else { [System.Drawing.Color]::FromArgb(61, 220, 132) }
                 $peekState.BadgeTxt = if (-not $pt.ok) { "离线" } else { "$($pt.ms)ms" }
-                if ($peekState.IsPeeking) { $peekForm.Invalidate() }
+                & $requestPeekRedraw
             }
         } catch {} finally {
             if ($st.GJob) { $st.GJob.Dispose() }
