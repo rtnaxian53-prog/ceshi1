@@ -319,36 +319,45 @@ $tokenScanBlock = {
 function Get-LiveAgentProgress {
     $brainDir = Join-Path $env:USERPROFILE ".gemini\antigravity\brain"
     if (-not (Test-Path $brainDir)) {
-        return [PSCustomObject]@{ available = $false; state = "none"; label = ""; updatedAt = "" }
+        return [PSCustomObject]@{ available = $false; state = "none"; runningCount = 0; label = ""; updatedAt = "" }
     }
     try {
-        $latest = Get-ChildItem -Path $brainDir -Filter "transcript.jsonl" -Recurse -Depth 3 -ErrorAction SilentlyContinue |
-                  Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if (-not $latest) {
-            return [PSCustomObject]@{ available = $true; state = "done"; label = "已完成"; updatedAt = "" }
+        $now = Get-Date
+        $cut = $now.AddMinutes(-60)
+        $logs = Get-ChildItem -Path $brainDir -Filter "transcript.jsonl" -Recurse -Depth 3 -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTime -ge $cut } | Sort-Object LastWriteTime -Descending
+        if (-not $logs -or @($logs).Count -eq 0) {
+            return [PSCustomObject]@{ available = $true; state = "done"; runningCount = 0; label = "全部完成"; updatedAt = "" }
         }
-        $ageSec = ((Get-Date) - $latest.LastWriteTime).TotalSeconds
-        $tail = Get-Content -Path $latest.FullName -Tail 3 -Encoding UTF8 -ErrorAction SilentlyContinue
-        $lastObj = $null
-        for ($i = @($tail).Count - 1; $i -ge 0; $i--) {
-            if (-not [string]::IsNullOrWhiteSpace($tail[$i])) {
-                try { $lastObj = $tail[$i] | ConvertFrom-Json; break } catch {}
+        $runningCount = 0
+        $latestTime = ""
+        foreach ($lf in $logs) {
+            if (-not $latestTime) { $latestTime = $lf.LastWriteTime.ToString("HH:mm:ss") }
+            $ageSec = ($now - $lf.LastWriteTime).TotalSeconds
+            $tail = Get-Content -Path $lf.FullName -Tail 3 -Encoding UTF8 -ErrorAction SilentlyContinue
+            $lastObj = $null
+            for ($i = @($tail).Count - 1; $i -ge 0; $i--) {
+                if (-not [string]::IsNullOrWhiteSpace($tail[$i])) {
+                    try { $lastObj = $tail[$i] | ConvertFrom-Json; break } catch {}
+                }
+            }
+            if ($lastObj) {
+                $isRun = $false
+                if ($lastObj.status -eq "RUNNING" -and $ageSec -lt 1800) { $isRun = $true }
+                elseif ($lastObj.type -in @("USER_INPUT", "GENERIC", "SYSTEM_MESSAGE") -and $ageSec -lt 600) { $isRun = $true }
+                elseif ($lastObj.type -eq "PLANNER_RESPONSE" -and $lastObj.status -ne "DONE" -and $ageSec -lt 600) { $isRun = $true }
+                if ($isRun) { $runningCount++ }
             }
         }
-        $isRunning = $false
-        if ($lastObj) {
-            if ($lastObj.status -eq "RUNNING") { $isRunning = $true }
-            elseif ($lastObj.type -in @("USER_INPUT", "GENERIC", "SYSTEM_MESSAGE") -and $ageSec -lt 300) { $isRunning = $true }
-            elseif ($lastObj.type -eq "PLANNER_RESPONSE" -and $lastObj.status -ne "DONE" -and $ageSec -lt 300) { $isRunning = $true }
-        }
         return [PSCustomObject]@{
-            available = $true
-            state     = if ($isRunning) { "running" } else { "done" }
-            label     = if ($isRunning) { "进行中" } else { "已完成" }
-            updatedAt = $latest.LastWriteTime.ToString("HH:mm:ss")
+            available    = $true
+            state        = if ($runningCount -gt 0) { "running" } else { "done" }
+            runningCount = $runningCount
+            label        = if ($runningCount -gt 0) { "${runningCount}个进行中" } else { "全部完成" }
+            updatedAt    = $latestTime
         }
     } catch {
-        return [PSCustomObject]@{ available = $false; state = "none"; label = ""; updatedAt = "" }
+        return [PSCustomObject]@{ available = $false; state = "none"; runningCount = 0; label = ""; updatedAt = "" }
     }
 }
 
@@ -713,6 +722,7 @@ $peekState = @{
     BadgeTxt      = "..."
     ProgAvailable = $false
     ProgState     = "done"
+    ProgCount     = 0
     ProgDotTick   = 0
     AnimMode      = "none"
     AnimStep      = 0
@@ -770,13 +780,13 @@ $peekForm.Add_Paint({
 
     # Progress status pill hanging cleanly right below the Android robot
     if ($peekState.ProgAvailable) {
-        $pW = 68; $pH = 19
+        $pW = 82; $pH = 19
         $pX = if ($peekState.Side -eq "right") { $s.Width - $pW - 2 } else { 2 }
         $pY = 95
         $isRun = ($peekState.ProgState -eq "running")
         $pClr = if ($isRun) { [System.Drawing.Color]::FromArgb(56, 189, 248) } else { [System.Drawing.Color]::FromArgb(34, 197, 94) }
         $dots = "." * (($peekState.ProgDotTick % 3) + 1)
-        $pTxt = if ($isRun) { "● 进行中$dots" } else { "✓ 已完成" }
+        $pTxt = if ($isRun) { "● $($peekState.ProgCount)个进行中$dots" } else { "✓ 全部完成" }
         $pPen = New-Object System.Drawing.Pen($pClr, 1.2)
         $pTxtBrush = New-Object System.Drawing.SolidBrush($pClr)
         $pFnt = New-Object System.Drawing.Font("Microsoft YaHei UI", 7.5, [System.Drawing.FontStyle]::Bold)
@@ -926,14 +936,15 @@ $gTimer.Add_Tick({
         $shared.AgentProgressJson = ($pg | ConvertTo-Json -Compress)
         $peekState.ProgAvailable = [bool]$pg.available
         $peekState.ProgState = [string]$pg.state
+        $peekState.ProgCount = [int]$pg.runningCount
         $peekState.ProgDotTick++
         if ($pg.available) {
             if ($pg.state -eq "running") {
                 $dots = "." * (($peekState.ProgDotTick % 3) + 1)
-                $wProg.Text = "处理进度: ● 进行中$dots ($($pg.updatedAt))"
+                $wProg.Text = "处理进度: ● $($pg.runningCount)个任务进行中$dots ($($pg.updatedAt))"
                 $wProg.ForeColor = $clrAccent
             } else {
-                $wProg.Text = "处理进度: ✓ 已完成 ($($pg.updatedAt))"
+                $wProg.Text = "处理进度: ✓ 全部完成 ($($pg.updatedAt))"
                 $wProg.ForeColor = $clrOk
             }
         } else {

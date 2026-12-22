@@ -350,7 +350,8 @@
       const cb = document.getElementById('progCardBadge');
       if (pg && pg.available) {
         const isRun = pg.state === 'running';
-        const txt = isRun ? `● 处理中... (${pg.updatedAt || ''})` : `✓ 已完成 (${pg.updatedAt || ''})`;
+        const cnt = pg.runningCount || 1;
+        const txt = isRun ? `● ${cnt}个任务进行中... (${pg.updatedAt || ''})` : `✓ 全部完成 (${pg.updatedAt || ''})`;
         const cls = isRun ? 'badge info' : 'badge ok';
         hb.style.display = 'inline-block'; hb.className = cls; hb.textContent = txt;
         cb.style.display = 'inline-block'; cb.className = cls; cb.textContent = txt;
