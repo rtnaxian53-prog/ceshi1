@@ -1,0 +1,1061 @@
+﻿param(
+    [switch]$Once,
+    [string]$ConfigPath = (Join-Path $PSScriptRoot "config.json")
+)
+
+$ErrorActionPreference = "Stop"
+[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+
+$DataDir = Join-Path $PSScriptRoot "data"
+if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
+
+$ApiKeysPath   = Join-Path $DataDir "api_keys.json"
+$TokenCfgPath  = Join-Path $DataDir "token_pricing.json"
+$WidgetPosPath = Join-Path $DataDir "widget_pos.json"
+$DashboardPath = Join-Path $PSScriptRoot "dashboard.html"
+
+function Load-Config {
+    if (-not (Test-Path $ConfigPath)) { throw "Config not found: $ConfigPath" }
+    return ((Get-Content -Path $ConfigPath -Raw -Encoding UTF8) | ConvertFrom-Json)
+}
+
+function Mask-Key([string]$k) {
+    if ([string]::IsNullOrWhiteSpace($k)) { return "" }
+    if ($k.Length -le 8) { return "****" }
+    return $k.Substring(0, 4) + "****" + $k.Substring($k.Length - 4)
+}
+
+function Load-ApiEntries {
+    $list = New-Object System.Collections.ArrayList
+    if (Test-Path $ApiKeysPath) {
+        try {
+            $raw = Get-Content -Path $ApiKeysPath -Raw -Encoding UTF8
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                $p = $raw | ConvertFrom-Json
+                if ($p -is [System.Array]) { foreach ($x in $p) { [void]$list.Add($x) } }
+                elseif ($null -ne $p) { [void]$list.Add($p) }
+            }
+        } catch {}
+    }
+    return ,$list
+}
+
+function Save-ApiEntries($list) {
+    $arr = @($list)
+    $json = if ($arr.Count -eq 0) { "[]" } elseif ($arr.Count -eq 1) { "[" + ($arr[0] | ConvertTo-Json -Depth 4 -Compress) + "]" } else { ($arr | ConvertTo-Json -Depth 4 -Compress) }
+    Set-Content -Path $ApiKeysPath -Value $json -Encoding UTF8
+}
+
+function Load-TokenPricing {
+    if (Test-Path $TokenCfgPath) {
+        try {
+            $raw = Get-Content -Path $TokenCfgPath -Raw -Encoding UTF8
+            if (-not [string]::IsNullOrWhiteSpace($raw)) { return ($raw | ConvertFrom-Json) }
+        } catch {}
+    }
+    return [PSCustomObject]@{
+        inputUsdPerM  = 2.0
+        cacheUsdPerM  = 0.2
+        outputUsdPerM = 12.0
+        usdToCny      = 7.25
+    }
+}
+
+function Resolve-ProxyUri($Config) {
+    $h = if ($Config.proxyHost) { $Config.proxyHost } else { "127.0.0.1" }
+    if ([int]$Config.proxyPort -gt 0) { return "http://${h}:$($Config.proxyPort)" }
+    $ports = if ($Config.autoDetectPorts) { $Config.autoDetectPorts } else { @(7897, 7890, 7891, 10809, 10808) }
+    foreach ($pt in $ports) {
+        $tcp = $null
+        try {
+            $tcp = New-Object System.Net.Sockets.TcpClient
+            $iar = $tcp.BeginConnect($h, [int]$pt, $null, $null)
+            if ($iar.AsyncWaitHandle.WaitOne(200, $false) -and $tcp.Connected) {
+                $tcp.EndConnect($iar)
+                return "http://${h}:${pt}"
+            }
+        } catch {} finally { if ($tcp) { $tcp.Dispose() } }
+    }
+    return ""
+}
+
+$googleProbeBlock = {
+    param($Url, $ProxyUri, $TimeoutMs)
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+    $ok = $false; $ms = -1; $err = ""
+    $resp = $null
+    try {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Method = "HEAD"
+        $req.Timeout = [int]$TimeoutMs
+        $req.ReadWriteTimeout = [int]$TimeoutMs
+        $req.AllowAutoRedirect = $false
+        $req.KeepAlive = $false
+        $req.UserAgent = "NetApiMonitor/1.0"
+        if ($ProxyUri) { $req.Proxy = New-Object System.Net.WebProxy($ProxyUri) }
+        $resp = $req.GetResponse()
+        $sw.Stop()
+        $code = [int]$resp.StatusCode
+        if ($code -ge 200 -and $code -lt 400) { $ok = $true; $ms = [int]$sw.ElapsedMilliseconds }
+        else { $err = "HTTP $code" }
+    } catch {
+        $err = $_.Exception.Message
+    } finally { if ($resp) { $resp.Dispose() } }
+    return [PSCustomObject]@{ ts = (Get-Date).ToString("HH:mm:ss"); ok = $ok; ms = $ms; err = $err }
+}
+
+$ipPurityBlock = {
+    param($ProxyUri)
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+    $info = [PSCustomObject]@{
+        ok           = $false
+        ip           = ""
+        country      = ""
+        countryCode  = ""
+        region       = ""
+        city         = ""
+        district     = ""
+        zip          = ""
+        fullLocation = ""
+        isp          = ""
+        org          = ""
+        asn          = ""
+        ipType       = "未知"
+        isProxy      = $false
+        isHosting    = $false
+        isMobile     = $false
+        riskScore    = -1
+        purityLabel  = "检测中"
+        purityLevel  = "info"
+        checkedAt    = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        error        = ""
+    }
+
+    function Fetch-Json($u, $pUri) {
+        $r = $null
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($u)
+            $req.Method = "GET"; $req.Timeout = 7000; $req.UserAgent = "NetApiMonitor/1.0"
+            if ($pUri) { $req.Proxy = New-Object System.Net.WebProxy($pUri) }
+            $r = $req.GetResponse()
+            $sr = New-Object System.IO.StreamReader($r.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            $txt = $sr.ReadToEnd(); $sr.Close()
+            return ($txt | ConvertFrom-Json)
+        } finally { if ($r) { $r.Dispose() } }
+    }
+
+    try {
+        $d1 = Fetch-Json "http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,district,zip,isp,org,as,mobile,proxy,hosting,query&lang=zh-CN" $ProxyUri
+        if ($d1 -and $d1.status -eq "success") {
+            $info.ok          = $true
+            $info.ip          = [string]$d1.query
+            $info.country     = [string]$d1.country
+            $info.countryCode = [string]$d1.countryCode
+            $info.region      = [string]$d1.regionName
+            $info.city        = [string]$d1.city
+            $info.district    = [string]$d1.district
+            $info.zip         = [string]$d1.zip
+            $info.isp         = [string]$d1.isp
+            $info.org         = [string]$d1.org
+            $info.asn         = [string]$d1.as
+            $info.isProxy     = [bool]$d1.proxy
+            $info.isHosting   = [bool]$d1.hosting
+            $info.isMobile    = [bool]$d1.mobile
+        }
+    } catch {
+        $info.error = $_.Exception.Message
+    }
+
+    if ($info.ok -and $info.ip) {
+        try {
+            $d2 = Fetch-Json "https://proxycheck.io/v2/$($info.ip)?vpn=1&asn=1&risk=1" $ProxyUri
+            $node = $d2.($info.ip)
+            if ($node) {
+                if ($null -ne $node.risk) { $info.riskScore = [int]$node.risk }
+                if ($node.proxy -eq "yes") { $info.isProxy = $true }
+                if ($node.type) { $info.ipType = [string]$node.type }
+                if ([string]::IsNullOrWhiteSpace($info.district) -and $node.city -and $node.city -ne $info.city) {
+                    $info.district = [string]$node.city
+                }
+                if ([string]::IsNullOrWhiteSpace($info.zip) -and $node.postcode) {
+                    $info.zip = [string]$node.postcode
+                }
+            }
+        } catch {}
+
+        # Build detailed location string (Country · Region · City · District/Town)
+        $parts = New-Object System.Collections.Generic.List[string]
+        foreach ($seg in @($info.country, $info.region, $info.city, $info.district)) {
+            if (-not [string]::IsNullOrWhiteSpace($seg) -and -not $parts.Contains($seg)) { $parts.Add($seg) }
+        }
+        $info.fullLocation = ($parts -join " · ")
+
+        if ($info.ipType -eq "未知") {
+            $info.ipType = if ($info.isMobile) { "移动网络" } elseif ($info.isHosting) { "机房/数据中心 (Hosting)" } else { "住宅/宽带 (Residential)" }
+        }
+
+        if ($info.isProxy -or ($info.riskScore -ge 66)) {
+            $info.purityLabel = "高风险 / 代理标记"
+            $info.purityLevel = "err"
+        } elseif ($info.riskScore -ge 41) {
+            $info.purityLabel = "中等风险"
+            $info.purityLevel = "warn"
+        } elseif ($info.isHosting) {
+            $info.purityLabel = "较干净（云机房 IP）"
+            $info.purityLevel = "ok"
+        } else {
+            $info.purityLabel = "高纯净（原生/住宅 IP）"
+            $info.purityLevel = "ok"
+        }
+    }
+    return $info
+}
+
+$tokenScanBlock = {
+    param($Pricing)
+    $brainDir = Join-Path $env:USERPROFILE ".gemini\antigravity\brain"
+    $todayStart = (Get-Date).Date
+    $todayConvs = 0; $totalConvs = 0
+    $todayUserMsgs = 0; $todayCalls = 0
+    $todayIn = 0L; $todayCache = 0L; $todayOut = 0L
+    $totalUserMsgs = 0; $totalCalls = 0
+    $totalIn = 0L; $totalCache = 0L; $totalOut = 0L
+
+    if (Test-Path $brainDir) {
+        $dirs = Get-ChildItem -Path $brainDir -Directory -ErrorAction SilentlyContinue
+        $totalConvs = @($dirs).Count
+        $logs = Get-ChildItem -Path $brainDir -Filter "transcript.jsonl" -Recurse -Depth 3 -ErrorAction SilentlyContinue
+        foreach ($lf in $logs) {
+            $hitToday = $false
+            try {
+                $lines = Get-Content -Path $lf.FullName -Encoding UTF8 -ErrorAction SilentlyContinue
+                foreach ($line in $lines) {
+                    if ($line -notmatch 'USER_INPUT|input_tokens|output_tokens') { continue }
+                    try {
+                        $o = $line | ConvertFrom-Json
+                        $isToday = $false
+                        if ($o.created_at) {
+                            if ([DateTime]::Parse($o.created_at).ToLocalTime() -ge $todayStart) { $isToday = $true; $hitToday = $true }
+                        }
+                        if ($o.type -eq "USER_INPUT") {
+                            $totalUserMsgs++
+                            if ($isToday) { $todayUserMsgs++ }
+                        }
+                        if ($o.input_tokens -or $o.output_tokens) {
+                            $inT = [long]$o.input_tokens; $caT = [long]$o.cache_read_tokens; $ouT = [long]$o.output_tokens
+                            $totalCalls++; $totalIn += $inT; $totalCache += $caT; $totalOut += $ouT
+                            if ($isToday) { $todayCalls++; $todayIn += $inT; $todayCache += $caT; $todayOut += $ouT }
+                        }
+                    } catch {}
+                }
+            } catch {}
+            if ($hitToday) { $todayConvs++ }
+        }
+    }
+
+    $inRate = if ($Pricing -and $Pricing.inputUsdPerM) { [double]$Pricing.inputUsdPerM } else { 2.0 }
+    $caRate = if ($Pricing -and $Pricing.cacheUsdPerM) { [double]$Pricing.cacheUsdPerM } else { 0.2 }
+    $ouRate = if ($Pricing -and $Pricing.outputUsdPerM) { [double]$Pricing.outputUsdPerM } else { 12.0 }
+    $fx     = if ($Pricing -and $Pricing.usdToCny) { [double]$Pricing.usdToCny } else { 7.25 }
+
+    $todayUncached = [Math]::Max(0L, $todayIn - $todayCache)
+    $todayCny = [Math]::Round((($todayUncached / 1000000.0) * $inRate + ($todayCache / 1000000.0) * $caRate + ($todayOut / 1000000.0) * $ouRate) * $fx, 2)
+    $totalUncached = [Math]::Max(0L, $totalIn - $totalCache)
+    $totalCny = [Math]::Round((($totalUncached / 1000000.0) * $inRate + ($totalCache / 1000000.0) * $caRate + ($totalOut / 1000000.0) * $ouRate) * $fx, 2)
+
+    return [PSCustomObject]@{
+        available     = (Test-Path $brainDir)
+        todayConvs    = $todayConvs
+        totalConvs    = $totalConvs
+        todayUserMsgs = $todayUserMsgs
+        todayCalls    = $todayCalls
+        todayInTok    = $todayIn
+        todayCacheTok = $todayCache
+        todayOutTok   = $todayOut
+        todayTotalTok = ($todayIn + $todayOut)
+        todayCny      = $todayCny
+        totalUserMsgs = $totalUserMsgs
+        totalTok      = ($totalIn + $totalOut)
+        totalCny      = $totalCny
+        inputUsdPerM  = $inRate
+        cacheUsdPerM  = $caRate
+        outputUsdPerM = $ouRate
+        usdToCny      = $fx
+        updatedAt     = (Get-Date).ToString("HH:mm:ss")
+    }
+}
+
+$cfg = Load-Config
+
+if ($Once) {
+    $pUri = Resolve-ProxyUri $cfg
+    $g = & $googleProbeBlock $cfg.googleTestUrl $pUri $cfg.timeoutMs
+    $ip = & $ipPurityBlock $pUri
+    Write-Host "Proxy: $(if($pUri){$pUri}else{'Direct'}) | Google: $(if($g.ok){"$($g.ms)ms"}else{'FAIL'}) | IP: $($ip.ip) ($($ip.fullLocation)) | Risk: $($ip.riskScore) ($($ip.purityLabel))"
+    exit 0
+}
+
+$mutexName = "Global\NetApiMonitorShareableMutex"
+$createdNew = $false
+$mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
+if (-not $createdNew) {
+    Start-Process "http://127.0.0.1:$($cfg.webPort)/"
+    exit 0
+}
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+$shared = [hashtable]::Synchronized(@{
+    Running           = $true
+    ProxyUri          = (Resolve-ProxyUri $cfg)
+    GoogleHistory     = (New-Object System.Collections.ArrayList)
+    GoogleSummaryJson = '{"ok":false,"ms":-1,"avgMs":-1,"minMs":-1,"maxMs":-1,"jitterMs":0,"uptimePct":0,"lossPct":0,"history":[]}'
+    IpPurityJson      = '{"ok":false,"purityLabel":"正在检测 IP 纯净度...","purityLevel":"info"}'
+    ApiEntries        = (Load-ApiEntries)
+    TokenPricing      = (Load-TokenPricing)
+    TokenStatsJson    = '{}'
+    TriggerIpRefresh  = $true
+    TriggerApiRefresh = $true
+    TriggerTokenScan  = $true
+    ApiKeysPath       = $ApiKeysPath
+    TokenCfgPath      = $TokenCfgPath
+})
+
+# Embedded HTTP Server Runspace
+$webPort = if ($cfg.webPort -gt 0) { [int]$cfg.webPort } else { 25776 }
+$httpPs = [powershell]::Create()
+[void]$httpPs.AddScript({
+    param($Shared, $Port, $DashPath)
+    function Mask-K($k) {
+        if ([string]::IsNullOrWhiteSpace($k)) { return "" }
+        if ($k.Length -le 8) { return "****" }
+        return $k.Substring(0, 4) + "****" + $k.Substring($k.Length - 4)
+    }
+    function Save-Apis($list, $path) {
+        $arr = @($list)
+        $json = if ($arr.Count -eq 0) { "[]" } elseif ($arr.Count -eq 1) { "[" + ($arr[0] | ConvertTo-Json -Depth 4 -Compress) + "]" } else { ($arr | ConvertTo-Json -Depth 4 -Compress) }
+        Set-Content -Path $path -Value $json -Encoding UTF8
+    }
+
+    $listener = New-Object System.Net.HttpListener
+    $listener.Prefixes.Add("http://127.0.0.1:$Port/")
+    try { $listener.Start() } catch { return }
+
+    while ($Shared.Running -and $listener.IsListening) {
+        $resp = $null
+        try {
+            $ctx = $listener.GetContext()
+            $req = $ctx.Request
+            $resp = $ctx.Response
+            $path = $req.Url.AbsolutePath
+
+            $contentType = "application/json; charset=utf-8"
+            $body = ""
+
+            if ($path -eq "/" -or $path -eq "/index.html") {
+                $contentType = "text/html; charset=utf-8"
+                $body = if (Test-Path $DashPath) { Get-Content -Path $DashPath -Raw -Encoding UTF8 } else { "<h1>dashboard.html not found</h1>" }
+            }
+            elseif ($path -eq "/api/network") {
+                $body = "{`"proxy`":`"$($Shared.ProxyUri)`",`"google`":$($Shared.GoogleSummaryJson),`"ip`":$($Shared.IpPurityJson)}"
+            }
+            elseif ($path -eq "/api/ip/refresh" -and $req.HttpMethod -eq "POST") {
+                $Shared.TriggerIpRefresh = $true
+                $body = '{"accepted":true}'
+            }
+            elseif ($path -eq "/api/tokens" -and $req.HttpMethod -eq "GET") {
+                $body = $Shared.TokenStatsJson
+            }
+            elseif ($path -eq "/api/tokens" -and $req.HttpMethod -eq "POST") {
+                $sr = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+                $inObj = ($sr.ReadToEnd()) | ConvertFrom-Json
+                $sr.Close()
+                $newP = [PSCustomObject]@{
+                    inputUsdPerM  = if ($null -ne $inObj.inputUsdPerM) { [double]$inObj.inputUsdPerM } else { 2.0 }
+                    cacheUsdPerM  = if ($null -ne $inObj.cacheUsdPerM) { [double]$inObj.cacheUsdPerM } else { 0.2 }
+                    outputUsdPerM = if ($null -ne $inObj.outputUsdPerM) { [double]$inObj.outputUsdPerM } else { 12.0 }
+                    usdToCny      = if ($null -ne $inObj.usdToCny -and [double]$inObj.usdToCny -gt 0) { [double]$inObj.usdToCny } else { 7.25 }
+                }
+                [System.Threading.Monitor]::Enter($Shared.SyncRoot)
+                try {
+                    $Shared.TokenPricing = $newP
+                    Set-Content -Path $Shared.TokenCfgPath -Value ($newP | ConvertTo-Json -Compress) -Encoding UTF8
+                } finally { [System.Threading.Monitor]::Exit($Shared.SyncRoot) }
+                $Shared.TriggerTokenScan = $true
+                $body = '{"ok":true}'
+            }
+            elseif ($path -eq "/api/apis" -and $req.HttpMethod -eq "GET") {
+                $out = @()
+                [System.Threading.Monitor]::Enter($Shared.SyncRoot)
+                try {
+                    if ($null -ne $Shared.ApiEntries) {
+                        foreach ($a in $Shared.ApiEntries) {
+                            $out += [PSCustomObject]@{
+                                id          = $a.id
+                                name        = $a.name
+                                provider    = $a.provider
+                                endpoint    = $a.endpoint
+                                maskedKey   = (Mask-K $a.apiKey)
+                                budget      = [double]$a.budget
+                                currency    = $a.currency
+                                useProxy    = [bool]$a.useProxy
+                                lastBalance = if ($null -ne $a.lastBalance) { [double]$a.lastBalance } else { $null }
+                                usedPct     = if ($null -ne $a.usedPct) { [double]$a.usedPct } else { 0 }
+                                isAvailable = [bool]$a.isAvailable
+                                lastChecked = $a.lastChecked
+                                lastError   = $a.lastError
+                            }
+                        }
+                    }
+                } finally { [System.Threading.Monitor]::Exit($Shared.SyncRoot) }
+                $body = if ($out.Count -eq 0) { "[]" } elseif ($out.Count -eq 1) { "[" + ($out[0] | ConvertTo-Json -Compress) + "]" } else { ($out | ConvertTo-Json -Compress) }
+            }
+            elseif ($path -eq "/api/apis" -and $req.HttpMethod -eq "POST") {
+                $sr = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+                $inObj = ($sr.ReadToEnd()) | ConvertFrom-Json
+                $sr.Close()
+                [System.Threading.Monitor]::Enter($Shared.SyncRoot)
+                try {
+                    if ($null -eq $Shared.ApiEntries) { $Shared.ApiEntries = New-Object System.Collections.ArrayList }
+                    $newItem = [PSCustomObject]@{
+                        id          = [Guid]::NewGuid().ToString("N").Substring(0, 10)
+                        name        = if ($inObj.name) { [string]$inObj.name } else { "API 账号" }
+                        provider    = if ($inObj.provider) { [string]$inObj.provider } else { "deepseek" }
+                        endpoint    = if ($inObj.endpoint) { [string]$inObj.endpoint } else { "https://api.deepseek.com/user/balance" }
+                        apiKey      = [string]$inObj.apiKey
+                        budget      = if ($null -ne $inObj.budget -and "$($inObj.budget)" -ne "") { [double]$inObj.budget } else { 0 }
+                        currency    = if ($inObj.currency) { [string]$inObj.currency } else { "CNY" }
+                        useProxy    = [bool]$inObj.useProxy
+                        lastBalance = if ($null -ne $inObj.lastBalance -and "$($inObj.lastBalance)" -ne "") { [double]$inObj.lastBalance } else { $null }
+                        usedPct     = 0
+                        isAvailable = $true
+                        lastChecked = ""
+                        lastError   = ""
+                    }
+                    [void]$Shared.ApiEntries.Add($newItem)
+                    Save-Apis $Shared.ApiEntries $Shared.ApiKeysPath
+                } finally { [System.Threading.Monitor]::Exit($Shared.SyncRoot) }
+                $Shared.TriggerApiRefresh = $true
+                $body = '{"ok":true}'
+            }
+            elseif ($path -eq "/api/apis/balance" -and $req.HttpMethod -eq "POST") {
+                $sr = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+                $inObj = ($sr.ReadToEnd()) | ConvertFrom-Json
+                $sr.Close()
+                [System.Threading.Monitor]::Enter($Shared.SyncRoot)
+                try {
+                    foreach ($a in $Shared.ApiEntries) {
+                        if ($a.id -eq $inObj.id) {
+                            $a.lastBalance = [double]$inObj.lastBalance
+                            $b = [double]$a.budget
+                            $a.usedPct = if ($b -gt 0) { [Math]::Min(100, [Math]::Max(0, [Math]::Round((($b - $a.lastBalance) / $b) * 100, 1))) } else { 0 }
+                            break
+                        }
+                    }
+                    Save-Apis $Shared.ApiEntries $Shared.ApiKeysPath
+                } finally { [System.Threading.Monitor]::Exit($Shared.SyncRoot) }
+                $body = '{"ok":true}'
+            }
+            elseif ($path -eq "/api/apis" -and $req.HttpMethod -eq "DELETE") {
+                $delId = $req.QueryString["id"]
+                [System.Threading.Monitor]::Enter($Shared.SyncRoot)
+                try {
+                    for ($i = $Shared.ApiEntries.Count - 1; $i -ge 0; $i--) {
+                        if ($Shared.ApiEntries[$i].id -eq $delId) { $Shared.ApiEntries.RemoveAt($i) }
+                    }
+                    Save-Apis $Shared.ApiEntries $Shared.ApiKeysPath
+                } finally { [System.Threading.Monitor]::Exit($Shared.SyncRoot) }
+                $body = '{"ok":true}'
+            }
+            elseif ($path -eq "/api/apis/refresh" -and $req.HttpMethod -eq "POST") {
+                $Shared.TriggerApiRefresh = $true
+                $body = '{"accepted":true}'
+            }
+            else {
+                $resp.StatusCode = 404
+                $body = '{"error":"not found"}'
+            }
+
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+            $resp.ContentType = $contentType
+            $resp.ContentLength64 = $bytes.Length
+            $resp.OutputStream.Write($bytes, 0, $bytes.Length)
+            $resp.OutputStream.Close()
+        } catch {
+            if (-not $Shared.Running) { break }
+            try {
+                if ($resp) {
+                    $eb = [System.Text.Encoding]::UTF8.GetBytes((@{ error = $_.Exception.Message } | ConvertTo-Json -Compress))
+                    $resp.StatusCode = 500; $resp.ContentType = "application/json; charset=utf-8"; $resp.ContentLength64 = $eb.Length
+                    $resp.OutputStream.Write($eb, 0, $eb.Length); $resp.OutputStream.Close()
+                }
+            } catch {}
+        }
+    }
+    try { $listener.Stop(); $listener.Close() } catch {}
+}).AddArgument($shared).AddArgument($webPort).AddArgument($DashboardPath)
+$httpHandle = $httpPs.BeginInvoke()
+
+# ===== Floating Desktop Widget + 8s Smooth-Fade Android Bugdroid Peek =====
+$baseWidgetOpacity = if ($cfg.widget -and $cfg.widget.opacity -gt 0.3) { [double]$cfg.widget.opacity } else { 0.92 }
+$widgetPos = @{ x = -1; y = -1; topMost = $(if ($cfg.widget -and $null -ne $cfg.widget.topMost) { [bool]$cfg.widget.topMost } else { $true }) }
+if (Test-Path $WidgetPosPath) {
+    try {
+        $wp = Get-Content -Path $WidgetPosPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -ne $wp.x) { $widgetPos.x = [int]$wp.x }
+        if ($null -ne $wp.y) { $widgetPos.y = [int]$wp.y }
+        if ($null -ne $wp.topMost) { $widgetPos.topMost = [bool]$wp.topMost }
+    } catch {}
+}
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = "Net & API Monitor Widget"
+$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+$form.ShowInTaskbar = $false
+$form.TopMost = $widgetPos.topMost
+$form.Size = New-Object System.Drawing.Size(304, 214)
+$form.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
+$form.Opacity = $baseWidgetOpacity
+$form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+
+$screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+if ($widgetPos.x -ge 0 -and $widgetPos.y -ge 0 -and $widgetPos.x -lt ($screen.Width - 60) -and $widgetPos.y -lt ($screen.Height - 60)) {
+    $form.Location = New-Object System.Drawing.Point($widgetPos.x, $widgetPos.y)
+} else {
+    $form.Location = New-Object System.Drawing.Point(($screen.Right - $form.Width - 18), ($screen.Bottom - $form.Height - 18))
+}
+
+$form.Add_Paint({
+    param($s, $e)
+    $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(51, 65, 85), 1)
+    $e.Graphics.DrawRectangle($pen, 0, 0, $s.Width - 1, $s.Height - 1)
+    $pen.Dispose()
+})
+
+$fontTitle = New-Object System.Drawing.Font("Microsoft YaHei UI", 9.5, [System.Drawing.FontStyle]::Bold)
+$fontMain  = New-Object System.Drawing.Font("Microsoft YaHei UI", 8.5, [System.Drawing.FontStyle]::Regular)
+$fontBold  = New-Object System.Drawing.Font("Microsoft YaHei UI", 8.5, [System.Drawing.FontStyle]::Bold)
+$fontMono  = New-Object System.Drawing.Font("Consolas", 8.5, [System.Drawing.FontStyle]::Regular)
+$clrText   = [System.Drawing.Color]::FromArgb(241, 245, 249)
+$clrMuted  = [System.Drawing.Color]::FromArgb(148, 163, 184)
+$clrOk     = [System.Drawing.Color]::FromArgb(34, 197, 94)
+$clrWarn   = [System.Drawing.Color]::FromArgb(245, 158, 11)
+$clrErr    = [System.Drawing.Color]::FromArgb(239, 68, 68)
+$clrAccent = [System.Drawing.Color]::FromArgb(56, 189, 248)
+$clrPurp   = [System.Drawing.Color]::FromArgb(167, 139, 250)
+
+function New-WLabel($x, $y, $w, $h, $txt, $font, $color) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.Location = New-Object System.Drawing.Point($x, $y)
+    $l.Size = New-Object System.Drawing.Size($w, $h)
+    $l.Text = $txt; $l.Font = $font; $l.ForeColor = $color
+    $l.BackColor = [System.Drawing.Color]::Transparent
+    return $l
+}
+function New-WBtn($x, $y, $w, $h, $txt) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Location = New-Object System.Drawing.Point($x, $y)
+    $b.Size = New-Object System.Drawing.Size($w, $h)
+    $b.Text = $txt
+    $b.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $b.FlatAppearance.BorderSize = 0
+    $b.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
+    $b.ForeColor = $clrText
+    $b.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 8)
+    $b.Cursor = [System.Windows.Forms.Cursors]::Hand
+    return $b
+}
+
+$wDot    = New-WLabel 12 10 16 20 "●" $fontTitle $clrOk
+$wTitle  = New-WLabel 28 11 150 20 "网络与 API 监控" $fontTitle $clrText
+$btnPin  = New-WBtn 190 8 34 22 $(if ($widgetPos.topMost) { "顶✓" } else { "顶" })
+$btnWeb  = New-WBtn 228 8 42 22 "面板"
+$btnMin  = New-WBtn 274 8 20 22 "×"
+
+$wIp     = New-WLabel 12 36 280 18 "出口 IP: 检测中..." $fontMain $clrAccent
+$wLoc    = New-WLabel 12 56 280 18 "地区: 检测中..." $fontMain $clrMuted
+$wPurity = New-WLabel 12 76 280 18 "纯净度: 检测中..." $fontBold $clrOk
+
+$div1 = New-Object System.Windows.Forms.Panel
+$div1.Location = New-Object System.Drawing.Point(12, 100)
+$div1.Size = New-Object System.Drawing.Size(280, 1)
+$div1.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
+
+$wGoogle = New-WLabel 12 108 280 18 "Google: 检测中..." $fontMono $clrText
+$wJitter = New-WLabel 12 128 280 18 "波动: ±0ms   均值: -ms   稳: -%" $fontMain $clrMuted
+
+$div2 = New-Object System.Windows.Forms.Panel
+$div2.Location = New-Object System.Drawing.Point(12, 152)
+$div2.Size = New-Object System.Drawing.Size(280, 1)
+$div2.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
+
+$wApi = New-WLabel 12 160 280 20 "API: 点击「面板」添加 Key" $fontMain $clrPurp
+$wTok = New-WLabel 12 184 280 20 "今日Token: 统计中..." $fontBold $clrOk
+
+$form.Controls.AddRange(@($wDot, $wTitle, $btnPin, $btnWeb, $btnMin, $wIp, $wLoc, $wPurity, $div1, $wGoogle, $wJitter, $div2, $wApi, $wTok))
+
+$dragState = @{ dragging = $false; offsetX = 0; offsetY = 0 }
+$saveWidgetPos = {
+    try { @{ x = $form.Location.X; y = $form.Location.Y; topMost = $form.TopMost } | ConvertTo-Json -Compress | Set-Content -Path $WidgetPosPath -Encoding UTF8 } catch {}
+}
+$onMouseDown = {
+    param($s, $e)
+    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+        $dragState.dragging = $true
+        $pt = [System.Windows.Forms.Control]::MousePosition
+        $dragState.offsetX = $pt.X - $form.Location.X
+        $dragState.offsetY = $pt.Y - $form.Location.Y
+    }
+}
+$onMouseMove = {
+    if ($dragState.dragging) {
+        $pt = [System.Windows.Forms.Control]::MousePosition
+        $form.Location = New-Object System.Drawing.Point(($pt.X - $dragState.offsetX), ($pt.Y - $dragState.offsetY))
+    }
+}
+$onMouseUp = {
+    if ($dragState.dragging) { $dragState.dragging = $false; & $saveWidgetPos }
+}
+foreach ($ctrl in @($form, $wDot, $wTitle, $wIp, $wLoc, $wPurity, $wGoogle, $wJitter, $wApi, $wTok)) {
+    $ctrl.Add_MouseDown($onMouseDown); $ctrl.Add_MouseMove($onMouseMove); $ctrl.Add_MouseUp($onMouseUp)
+}
+
+# Android Bugdroid Sideways-Peeking Form (pure white eyes, belly-only pill badge, smooth fade & slide)
+$peekForm = New-Object System.Windows.Forms.Form
+$peekForm.Text = "Android Peek"
+$peekForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+$peekForm.ShowInTaskbar = $false
+$peekForm.TopMost = $widgetPos.topMost
+$peekForm.Size = New-Object System.Drawing.Size(112, 94)
+$peekKeyColor = [System.Drawing.Color]::FromArgb(1, 2, 3)
+$peekForm.BackColor = $peekKeyColor
+$peekForm.TransparencyKey = $peekKeyColor
+$peekForm.Opacity = 0.0
+$peekForm.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$peekForm.Cursor = [System.Windows.Forms.Cursors]::Hand
+
+$peekState = @{
+    Enabled   = $true
+    IsPeeking = $false
+    Side      = "right"
+    IdleSec   = 0
+    StatusClr = [System.Drawing.Color]::FromArgb(61, 220, 132)
+    BadgeTxt  = "..."
+    AnimMode  = "none"
+    AnimStep  = 0
+    AnimTotal = 12
+    TargetX   = 0
+    HiddenX   = 0
+    PeekY     = 0
+}
+
+$peekForm.Add_Paint({
+    param($s, $e)
+    $g = $e.Graphics
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::None
+    $g.Clear($peekKeyColor)
+
+    $bodyBrush  = New-Object System.Drawing.SolidBrush($peekState.StatusClr)
+    $eyeBrush   = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+    $antPen     = New-Object System.Drawing.Pen($peekState.StatusClr, 4)
+    $antPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $antPen.EndCap   = [System.Drawing.Drawing2D.LineCap]::Round
+
+    $saved = $g.Save()
+    if ($peekState.Side -eq "right") {
+        $g.TranslateTransform(76, 48); $g.RotateTransform(-74)
+    } else {
+        $g.TranslateTransform(36, 48); $g.RotateTransform(74)
+    }
+
+    $g.DrawLine($antPen, -14, -36, -23, -52)
+    $g.DrawLine($antPen,  14, -36,  23, -52)
+    $g.FillPie($bodyBrush, -28, -42, 56, 54, 180, 180)
+    $g.FillEllipse($eyeBrush, -15, -31, 8, 8)
+    $g.FillEllipse($eyeBrush,   7, -31, 8, 8)
+    $g.FillRectangle($bodyBrush, -28, -11, 56, 46)
+    $g.FillEllipse($bodyBrush, -39, -11, 10, 10); $g.FillRectangle($bodyBrush, -39, -6, 10, 22); $g.FillEllipse($bodyBrush, -39, 11, 10, 10)
+    $g.FillEllipse($bodyBrush,  29, -11, 10, 10); $g.FillRectangle($bodyBrush,  29, -6, 10, 22); $g.FillEllipse($bodyBrush,  29, 11, 10, 10)
+    $g.Restore($saved)
+
+    $pillW = 44; $pillH = 18
+    $pillX = if ($peekState.Side -eq "right") { 67 } else { 1 }
+    $pillY = 41
+    $pillBg   = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(15, 23, 42))
+    $pillPen  = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(241, 245, 249), 1)
+    $txtBrush = New-Object System.Drawing.SolidBrush($peekState.StatusClr)
+    $g.FillRectangle($pillBg, ($pillX + 4), $pillY, ($pillW - 8), $pillH)
+    $g.FillEllipse($pillBg, $pillX, $pillY, 10, $pillH)
+    $g.FillEllipse($pillBg, ($pillX + $pillW - 10), $pillY, 10, $pillH)
+    $g.DrawRectangle($pillPen, ($pillX + 1), ($pillY + 1), ($pillW - 2), ($pillH - 2))
+
+    $fnt = New-Object System.Drawing.Font("Consolas", 7.5, [System.Drawing.FontStyle]::Bold)
+    $sf = New-Object System.Drawing.StringFormat
+    $sf.Alignment = [System.Drawing.StringAlignment]::Center
+    $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
+    $g.DrawString($peekState.BadgeTxt, $fnt, $txtBrush, (New-Object System.Drawing.RectangleF($pillX, $pillY, $pillW, $pillH)), $sf)
+
+    $sf.Dispose(); $fnt.Dispose(); $pillBg.Dispose(); $pillPen.Dispose(); $txtBrush.Dispose()
+    $bodyBrush.Dispose(); $eyeBrush.Dispose(); $antPen.Dispose()
+})
+
+$animTimer = New-Object System.Windows.Forms.Timer
+$animTimer.Interval = 18
+$animTimer.Add_Tick({
+    if ($peekState.AnimMode -eq "none") { $animTimer.Stop(); return }
+    $peekState.AnimStep++
+    $t = [Math]::Min(1.0, $peekState.AnimStep / [double]$peekState.AnimTotal)
+    $ease = 1.0 - [Math]::Pow((1.0 - $t), 3)
+    switch ($peekState.AnimMode) {
+        "toPeek_fadeOut" {
+            $form.Opacity = [Math]::Max(0.0, $baseWidgetOpacity * (1.0 - $t))
+            if ($t -ge 1.0) {
+                $form.Hide(); $form.Opacity = $baseWidgetOpacity
+                $peekForm.Location = New-Object System.Drawing.Point($peekState.HiddenX, $peekState.PeekY)
+                $peekForm.Opacity = 0.0; $peekForm.TopMost = $form.TopMost
+                $peekForm.Show(); $peekForm.Invalidate()
+                $peekState.AnimMode = "toPeek_slideIn"; $peekState.AnimStep = 0
+            }
+        }
+        "toPeek_slideIn" {
+            $cx = [int][Math]::Round($peekState.HiddenX + ($peekState.TargetX - $peekState.HiddenX) * $ease)
+            $peekForm.Location = New-Object System.Drawing.Point($cx, $peekState.PeekY)
+            $peekForm.Opacity = [Math]::Min(0.98, 0.98 * $ease)
+            if ($t -ge 1.0) { $peekState.AnimMode = "none"; $animTimer.Stop() }
+        }
+        "toCard_slideOut" {
+            $cx = [int][Math]::Round($peekState.TargetX + ($peekState.HiddenX - $peekState.TargetX) * $ease)
+            $peekForm.Location = New-Object System.Drawing.Point($cx, $peekState.PeekY)
+            $peekForm.Opacity = [Math]::Max(0.0, 0.98 * (1.0 - $t))
+            if ($t -ge 1.0) {
+                $peekForm.Hide(); $form.Opacity = 0.0; $form.Show(); $form.BringToFront()
+                $peekState.AnimMode = "toCard_fadeIn"; $peekState.AnimStep = 0
+            }
+        }
+        "toCard_fadeIn" {
+            $form.Opacity = [Math]::Min($baseWidgetOpacity, $baseWidgetOpacity * $ease)
+            if ($t -ge 1.0) { $form.Opacity = $baseWidgetOpacity; $peekState.AnimMode = "none"; $animTimer.Stop() }
+        }
+    }
+})
+
+$enterPeekMode = {
+    if ($peekState.IsPeeking -or $peekState.AnimMode -ne "none" -or -not $form.Visible -or $dragState.dragging) { return }
+    $wa = [System.Windows.Forms.Screen]::FromControl($form).WorkingArea
+    $centerX = $form.Location.X + ($form.Width / 2)
+    $peekState.Side = if ($centerX -lt ($wa.Left + $wa.Width / 2)) { "left" } else { "right" }
+    $peekState.TargetX = if ($peekState.Side -eq "right") { $wa.Right - $peekForm.Width } else { $wa.Left }
+    $peekState.HiddenX = if ($peekState.Side -eq "right") { $wa.Right + 6 } else { $wa.Left - $peekForm.Width - 6 }
+    $peekState.PeekY = [Math]::Max($wa.Top + 10, [Math]::Min($wa.Bottom - $peekForm.Height - 10, $form.Location.Y + 40))
+    $peekState.IsPeeking = $true; $peekState.AnimMode = "toPeek_fadeOut"; $peekState.AnimStep = 0
+    $animTimer.Start()
+}
+$exitPeekMode = {
+    if (-not $peekState.IsPeeking -or $peekState.AnimMode -eq "toCard_slideOut" -or $peekState.AnimMode -eq "toCard_fadeIn") { return }
+    $peekState.IsPeeking = $false; $peekState.IdleSec = 0
+    $peekState.AnimMode = "toCard_slideOut"; $peekState.AnimStep = 0
+    $animTimer.Start()
+}
+
+$openWeb = { Start-Process "http://127.0.0.1:$webPort/" }
+$peekForm.Add_MouseEnter($exitPeekMode)
+$peekForm.Add_Click($exitPeekMode)
+$btnWeb.Add_Click($openWeb)
+$wApi.Add_DoubleClick($openWeb)
+$wTok.Add_DoubleClick($openWeb)
+$btnPin.Add_Click({
+    $form.TopMost = -not $form.TopMost; $peekForm.TopMost = $form.TopMost
+    $btnPin.Text = if ($form.TopMost) { "顶✓" } else { "顶" }
+    & $saveWidgetPos
+})
+$btnMin.Add_Click({ $peekState.IsPeeking = $false; $peekForm.Hide(); $form.Hide() })
+
+if (-not $cfg.widget -or $cfg.widget.enabled -ne $false) { $form.Show() }
+
+# Tray Icon
+$notifyIcon = New-Object System.Windows.Forms.NotifyIcon
+$notifyIcon.Icon = [System.Drawing.SystemIcons]::Shield
+$notifyIcon.Text = "网络与 API 监控: 运行中"
+$notifyIcon.Visible = $true
+
+$menu = New-Object System.Windows.Forms.ContextMenuStrip
+$itemToggleWidget = $menu.Items.Add("显示/隐藏 桌面提示板")
+$itemTogglePeek   = $menu.Items.Add("8秒贴边变安卓小人: 开")
+$itemOpen         = $menu.Items.Add("打开监控面板 (http://127.0.0.1:$webPort)")
+$itemIp           = $menu.Items.Add("重新检测 IP 纯净度")
+$itemCfg          = $menu.Items.Add("打开配置文件")
+$menu.Items.Add("-") | Out-Null
+$itemExit = $menu.Items.Add("退出监控")
+$notifyIcon.ContextMenuStrip = $menu
+
+$itemToggleWidget.Add_Click({
+    if ($form.Visible -or $peekState.IsPeeking) { $peekState.IsPeeking = $false; $peekForm.Hide(); $form.Hide() }
+    else { $peekState.IdleSec = 0; $form.Show(); $form.BringToFront() }
+})
+$itemTogglePeek.Add_Click({
+    $peekState.Enabled = -not $peekState.Enabled
+    $itemTogglePeek.Text = if ($peekState.Enabled) { "8秒贴边变安卓小人: 开" } else { "8秒贴边变安卓小人: 关" }
+    if (-not $peekState.Enabled -and $peekState.IsPeeking) { & $exitPeekMode }
+})
+$itemOpen.Add_Click($openWeb)
+$notifyIcon.Add_DoubleClick({
+    if ($peekState.IsPeeking) { & $exitPeekMode }
+    elseif (-not $form.Visible) { $peekState.IdleSec = 0; $form.Show(); $form.BringToFront() }
+    else { & $openWeb }
+})
+$itemIp.Add_Click({ $shared.TriggerIpRefresh = $true })
+$itemCfg.Add_Click({ Start-Process notepad.exe $ConfigPath })
+
+$st = @{
+    GJob = $null; GHandle = $null; GBusy = $false
+    IpJob = $null; IpHandle = $null; IpBusy = $false; LastIp = [DateTime]::MinValue
+    ApiJob = $null; ApiHandle = $null; ApiBusy = $false; LastApi = [DateTime]::MinValue
+    LastTok = [DateTime]::MinValue
+    MaxPts = if ($cfg.maxHistoryPoints -gt 20) { [int]$cfg.maxHistoryPoints } else { 300 }
+}
+
+$itemExit.Add_Click({
+    $shared.Running = $false
+    $animTimer.Stop(); $gTimer.Stop(); $pollTimer.Stop()
+    $peekForm.Close(); $peekForm.Dispose(); $form.Close(); $form.Dispose()
+    $notifyIcon.Visible = $false; $notifyIcon.Dispose()
+    try { (Invoke-WebRequest -Uri "http://127.0.0.1:$webPort/api/network" -TimeoutSec 1 -UseBasicParsing) | Out-Null } catch {}
+    [System.Windows.Forms.Application]::Exit()
+})
+
+# 1-Second Google Ping + 8s Idle Check Timer
+$gTimer = New-Object System.Windows.Forms.Timer
+$gTimer.Interval = if ($cfg.googleIntervalMs -ge 500) { [int]$cfg.googleIntervalMs } else { 1000 }
+$gTimer.Add_Tick({
+    if ($peekState.Enabled -and $form.Visible -and -not $peekState.IsPeeking -and -not $dragState.dragging) {
+        $mp = [System.Windows.Forms.Control]::MousePosition
+        if ($form.Bounds.Contains($mp)) { $peekState.IdleSec = 0 }
+        else {
+            $peekState.IdleSec++
+            if ($peekState.IdleSec -ge 8) { & $enterPeekMode }
+        }
+    }
+    if ($st.GBusy) { return }
+    $st.GBusy = $true
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript($googleProbeBlock).AddArgument($cfg.googleTestUrl).AddArgument($shared.ProxyUri).AddArgument($cfg.timeoutMs)
+    $st.GJob = $ps; $st.GHandle = $ps.BeginInvoke()
+})
+
+# Main Poll Timer (250ms)
+$pollTimer = New-Object System.Windows.Forms.Timer
+$pollTimer.Interval = 250
+$pollTimer.Add_Tick({
+    # 1. Google 1s result
+    if ($st.GBusy -and $st.GHandle -and $st.GHandle.IsCompleted) {
+        try {
+            $out = $st.GJob.EndInvoke($st.GHandle)
+            if ($out -and $out.Count -gt 0) {
+                $pt = $out[0]
+                [void]$shared.GoogleHistory.Add($pt)
+                while ($shared.GoogleHistory.Count -gt $st.MaxPts) { $shared.GoogleHistory.RemoveAt(0) }
+                $arr = $shared.GoogleHistory.ToArray()
+                $okArr = @($arr | Where-Object { $_.ok })
+                $tot = [Math]::Max(1, @($arr).Count)
+                $okCnt = @($okArr).Count
+                $uptime = [Math]::Round(($okCnt / $tot) * 100, 1)
+                $loss = [Math]::Round(100 - $uptime, 1)
+                $avgMs = -1; $minMs = -1; $maxMs = -1; $jitter = 0
+                if ($okCnt -gt 0) {
+                    $m = $okArr | Measure-Object -Property ms -Average -Minimum -Maximum
+                    $avgMs = [int][Math]::Round($m.Average)
+                    $minMs = [int]$m.Minimum
+                    $maxMs = [int]$m.Maximum
+                    if ($okCnt -gt 1) {
+                        $diffSum = 0
+                        for ($i = 1; $i -lt $okCnt; $i++) { $diffSum += [Math]::Abs($okArr[$i].ms - $okArr[$i - 1].ms) }
+                        $jitter = [int][Math]::Round($diffSum / ($okCnt - 1))
+                    }
+                }
+                $recent = if (@($arr).Count -gt 90) { $arr[(@($arr).Count - 90)..(@($arr).Count - 1)] } else { $arr }
+                $sumObj = [PSCustomObject]@{
+                    ok        = $pt.ok
+                    ms        = $pt.ms
+                    err       = $pt.err
+                    avgMs     = $avgMs
+                    minMs     = $minMs
+                    maxMs     = $maxMs
+                    jitterMs  = $jitter
+                    uptimePct = $uptime
+                    lossPct   = $loss
+                    ts        = $pt.ts
+                    history   = $recent
+                }
+                $shared.GoogleSummaryJson = ($sumObj | ConvertTo-Json -Depth 4 -Compress)
+                $tip = if ($pt.ok) { "Google: $($pt.ms)ms | 波动 ±${jitter}ms | 稳 ${uptime}%" } else { "Google: 连接超时" }
+                $notifyIcon.Text = if ($tip.Length -gt 60) { $tip.Substring(0, 60) } else { $tip }
+
+                # Sync desktop widget & Android peeking badge
+                $highLat = ($pt.ok -and $cfg.highLatencyMs -gt 0 -and $pt.ms -ge [int]$cfg.highLatencyMs)
+                $wDot.ForeColor = if (-not $pt.ok) { $clrErr } elseif ($highLat) { $clrWarn } else { $clrOk }
+                $wGoogle.Text = if ($pt.ok) { "Google: $($pt.ms)ms  (min $minMs / max $maxMs)" } else { "Google: 连接超时!" }
+                $wGoogle.ForeColor = if (-not $pt.ok) { $clrErr } elseif ($highLat) { $clrWarn } else { $clrText }
+                $wJitter.Text = "波动: ±${jitter}ms  |  均值: ${avgMs}ms  |  稳: ${uptime}%"
+
+                $peekState.StatusClr = if (-not $pt.ok) { $clrErr } elseif ($highLat) { $clrWarn } else { [System.Drawing.Color]::FromArgb(61, 220, 132) }
+                $peekState.BadgeTxt = if (-not $pt.ok) { "离线" } else { "$($pt.ms)ms" }
+                if ($peekState.IsPeeking) { $peekForm.Invalidate() }
+            }
+        } catch {} finally {
+            if ($st.GJob) { $st.GJob.Dispose() }
+            $st.GJob = $null; $st.GHandle = $null; $st.GBusy = $false
+        }
+    }
+
+    # 2. IP Purity & Town Location refresh
+    $ipInt = if ($cfg.ipCheckIntervalMinutes -gt 0) { [int]$cfg.ipCheckIntervalMinutes } else { 5 }
+    if (-not $st.IpBusy -and ($shared.TriggerIpRefresh -or (((Get-Date) - $st.LastIp).TotalMinutes -ge $ipInt))) {
+        $shared.TriggerIpRefresh = $false
+        $shared.ProxyUri = Resolve-ProxyUri $cfg
+        $st.IpBusy = $true
+        $ps = [powershell]::Create()
+        [void]$ps.AddScript($ipPurityBlock).AddArgument($shared.ProxyUri)
+        $st.IpJob = $ps; $st.IpHandle = $ps.BeginInvoke()
+    }
+    if ($st.IpBusy -and $st.IpHandle -and $st.IpHandle.IsCompleted) {
+        try {
+            $out = $st.IpJob.EndInvoke($st.IpHandle)
+            if ($out -and $out.Count -gt 0) {
+                $ipObj = $out[0]
+                $shared.IpPurityJson = ($ipObj | ConvertTo-Json -Depth 4 -Compress)
+                if ($ipObj.ok) {
+                    $wIp.Text = "IP: $($ipObj.ip)  ($($ipObj.ipType))"
+                    $locShort = if ($ipObj.fullLocation.Length -gt 24) { $ipObj.fullLocation.Substring(0, 24) } else { $ipObj.fullLocation }
+                    $wLoc.Text = "地区: $locShort"
+                    $rsTxt = if ($ipObj.riskScore -ge 0) { "风险分 $($ipObj.riskScore)/100" } else { "" }
+                    $wPurity.Text = "纯净度: $($ipObj.purityLabel) $rsTxt"
+                    $wPurity.ForeColor = if ($ipObj.purityLevel -eq "err") { $clrErr } elseif ($ipObj.purityLevel -eq "warn") { $clrWarn } else { $clrOk }
+                }
+            }
+        } catch {} finally {
+            if ($st.IpJob) { $st.IpJob.Dispose() }
+            $st.IpJob = $null; $st.IpHandle = $null; $st.IpBusy = $false; $st.LastIp = Get-Date
+        }
+    }
+
+    # 3. API Balances refresh
+    $apiInt = if ($cfg.apiCheckIntervalMinutes -gt 0) { [int]$cfg.apiCheckIntervalMinutes } else { 5 }
+    if (-not $st.ApiBusy -and ($shared.TriggerApiRefresh -or (((Get-Date) - $st.LastApi).TotalMinutes -ge $apiInt))) {
+        $shared.TriggerApiRefresh = $false
+        $snap = @()
+        [System.Threading.Monitor]::Enter($shared.SyncRoot)
+        try { if ($null -ne $shared.ApiEntries) { foreach ($a in $shared.ApiEntries) { $snap += $a } } } finally { [System.Threading.Monitor]::Exit($shared.SyncRoot) }
+        if ($snap.Count -gt 0) {
+            $st.ApiBusy = $true
+            $ps = [powershell]::Create()
+            [void]$ps.AddScript({
+                param($Entries, $ProxyUri)
+                [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+                $res = @()
+                foreach ($Entry in $Entries) {
+                    $nowStr = (Get-Date).ToString("HH:mm:ss")
+                    $Entry.lastChecked = $nowStr
+                    if ($Entry.provider -eq "custom") {
+                        $b = [double]$Entry.budget; $rem = if ($null -ne $Entry.lastBalance) { [double]$Entry.lastBalance } else { 0 }
+                        $Entry.usedPct = if ($b -gt 0) { [Math]::Min(100, [Math]::Max(0, [Math]::Round((($b - $rem) / $b) * 100, 1))) } else { 0 }
+                        $Entry.isAvailable = ($rem -gt 0 -or $b -eq 0); $Entry.lastError = ""; $res += $Entry; continue
+                    }
+                    if ($Entry.provider -eq "antdigital") {
+                        $ep = if ($Entry.endpoint) { $Entry.endpoint } else { "https://maas-api.antdigital.com/v1/models" }
+                        $r = $null
+                        try {
+                            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                            $req = [System.Net.HttpWebRequest]::Create($ep)
+                            $req.Method = "GET"; $req.Timeout = 7000; $req.Headers.Add("Authorization", "Bearer $($Entry.apiKey)")
+                            if ($Entry.useProxy -and $ProxyUri) { $req.Proxy = New-Object System.Net.WebProxy($ProxyUri) }
+                            $r = $req.GetResponse(); $sw.Stop()
+                            $sr = New-Object System.IO.StreamReader($r.GetResponseStream(), [System.Text.Encoding]::UTF8)
+                            $d = ($sr.ReadToEnd()) | ConvertFrom-Json; $sr.Close()
+                            $cnt = if ($d.data) { @($d.data).Count } else { 0 }
+                            $Entry.isAvailable = ($cnt -gt 0); $Entry.lastError = ""
+                            $Entry.lastChecked = "$nowStr (有效 · ${cnt}模型 · $($sw.ElapsedMilliseconds)ms)"
+                            $b = [double]$Entry.budget; $rem = if ($null -ne $Entry.lastBalance) { [double]$Entry.lastBalance } else { 0 }
+                            $Entry.usedPct = if ($b -gt 0 -and $null -ne $Entry.lastBalance) { [Math]::Min(100, [Math]::Max(0, [Math]::Round((($b - $rem) / $b) * 100, 1))) } else { 0 }
+                        } catch { $Entry.isAvailable = $false; $Entry.lastError = $_.Exception.Message } finally { if ($r) { $r.Dispose() } }
+                        $res += $Entry; continue
+                    }
+                    # DeepSeek Official
+                    $ep = if ($Entry.endpoint) { $Entry.endpoint } else { "https://api.deepseek.com/user/balance" }
+                    $r = $null
+                    try {
+                        $req = [System.Net.HttpWebRequest]::Create($ep)
+                        $req.Method = "GET"; $req.Timeout = 7000; $req.Headers.Add("Authorization", "Bearer $($Entry.apiKey)")
+                        if ($Entry.useProxy -and $ProxyUri) { $req.Proxy = New-Object System.Net.WebProxy($ProxyUri) }
+                        $r = $req.GetResponse()
+                        $sr = New-Object System.IO.StreamReader($r.GetResponseStream(), [System.Text.Encoding]::UTF8)
+                        $d = ($sr.ReadToEnd()) | ConvertFrom-Json; $sr.Close()
+                        $Entry.isAvailable = [bool]$d.is_available
+                        if ($d.balance_infos -and $d.balance_infos.Count -gt 0) {
+                            $bi = $d.balance_infos[0]
+                            $Entry.currency = $bi.currency; $Entry.lastBalance = [double]$bi.total_balance
+                            $b = [double]$Entry.budget
+                            $Entry.usedPct = if ($b -gt 0) { [Math]::Min(100, [Math]::Round(([Math]::Max(0, $b - $Entry.lastBalance) / $b) * 100, 1)) } else { 0 }
+                        }
+                        $Entry.lastError = ""
+                    } catch { $Entry.isAvailable = $false; $Entry.lastError = $_.Exception.Message } finally { if ($r) { $r.Dispose() } }
+                    $res += $Entry
+                }
+                return $res
+            }).AddArgument($snap).AddArgument($shared.ProxyUri)
+            $st.ApiJob = $ps; $st.ApiHandle = $ps.BeginInvoke()
+        } else { $st.LastApi = Get-Date }
+    }
+    if ($st.ApiBusy -and $st.ApiHandle -and $st.ApiHandle.IsCompleted) {
+        try {
+            $out = $st.ApiJob.EndInvoke($st.ApiHandle)
+            if ($out) {
+                [System.Threading.Monitor]::Enter($shared.SyncRoot)
+                try {
+                    foreach ($u in $out) {
+                        for ($i = 0; $i -lt $shared.ApiEntries.Count; $i++) {
+                            if ($shared.ApiEntries[$i].id -eq $u.id) { $shared.ApiEntries[$i] = $u; break }
+                        }
+                    }
+                    Save-ApiEntries $shared.ApiEntries
+                } finally { [System.Threading.Monitor]::Exit($shared.SyncRoot) }
+                if ($shared.ApiEntries.Count -gt 0) {
+                    $a0 = $shared.ApiEntries[0]
+                    if ($a0.lastError) { $wApi.Text = "$($a0.name): 查询失败"; $wApi.ForeColor = $clrErr }
+                    elseif ($null -ne $a0.lastBalance) {
+                        $sym = if ($a0.currency -eq "USD") { "$" } else { "¥" }
+                        $wApi.Text = "$($a0.name): $sym$($a0.lastBalance) (已用 $($a0.usedPct)%)"
+                        $wApi.ForeColor = $clrPurp
+                    } else { $wApi.Text = "$($a0.name): 有效可用"; $wApi.ForeColor = $clrOk }
+                }
+            }
+        } catch {} finally {
+            if ($st.ApiJob) { $st.ApiJob.Dispose() }
+            $st.ApiJob = $null; $st.ApiHandle = $null; $st.ApiBusy = $false; $st.LastApi = Get-Date
+        }
+    }
+
+    # 4. Today Token & RMB cost scan (every 10s or on demand)
+    if ($shared.TriggerTokenScan -or (((Get-Date) - $st.LastTok).TotalSeconds -ge 10)) {
+        $shared.TriggerTokenScan = $false
+        $st.LastTok = Get-Date
+        try {
+            $ts = & $tokenScanBlock $shared.TokenPricing
+            $shared.TokenStatsJson = ($ts | ConvertTo-Json -Compress)
+            $tShort = if ($ts.todayTotalTok -ge 1000000) { "$([Math]::Round($ts.todayTotalTok / 1000000.0, 2))M" } elseif ($ts.todayTotalTok -ge 1000) { "$([Math]::Round($ts.todayTotalTok / 1000.0, 1))K" } else { "$($ts.todayTotalTok)" }
+            $wTok.Text = "今日Token: $($ts.todayUserMsgs)次 · $tShort (约 ¥$($ts.todayCny))"
+        } catch {}
+    }
+})
+
+$pollTimer.Start()
+$gTimer.Start()
+
+try {
+    [System.Windows.Forms.Application]::Run()
+} finally {
+    $shared.Running = $false
+    try { $httpPs.Dispose() } catch {}
+    if ($mutex) { try { $mutex.ReleaseMutex() } catch {}; $mutex.Dispose() }
+}

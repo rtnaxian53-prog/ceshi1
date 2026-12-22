@@ -1,0 +1,556 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>网络纯净度 & API 费用监控</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --bg-card: #111827;
+      --border: #1f2937;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --purp: #a78bfa;
+      --grid: rgba(148, 163, 184, 0.14);
+      --shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    }
+    [data-theme="light"] {
+      --bg: #f1f5f9;
+      --bg-card: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #64748b;
+      --accent: #0284c7;
+      --ok: #16a34a;
+      --warn: #d97706;
+      --err: #dc2626;
+      --purp: #7c3aed;
+      --grid: rgba(100, 116, 139, 0.16);
+      --shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.5; min-height: 100vh; padding: 20px;
+    }
+    .container { max-width: 1180px; margin: 0 auto; }
+
+    .header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; margin-bottom: 18px; padding: 16px 20px;
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .pulse { width: 12px; height: 12px; border-radius: 50%; background: var(--ok); animation: pulse 2s infinite; }
+    .pulse.err { background: var(--err); }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55); }
+      70% { box-shadow: 0 0 0 10px rgba(34, 197, 94, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
+    }
+    .brand h1 { font-size: 18px; font-weight: 700; }
+    .brand .sub { font-size: 12px; color: var(--text-muted); }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .btn {
+      padding: 7px 12px; font-size: 13px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--text);
+      cursor: pointer; transition: all 0.15s; text-decoration: none;
+    }
+    .btn:hover { border-color: var(--accent); color: var(--accent); }
+    .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .btn.danger { border-color: rgba(239, 68, 68, 0.4); color: var(--err); }
+
+    .section-label {
+      font-size: 13px; font-weight: 700; color: var(--text-muted); letter-spacing: 0.6px;
+      margin: 18px 0 10px; display: flex; align-items: center; gap: 8px;
+    }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 14px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; margin-bottom: 14px; }
+    @media (max-width: 960px) { .grid-4 { grid-template-columns: repeat(2, 1fr); } .grid-2 { grid-template-columns: 1fr; } }
+    @media (max-width: 560px) { .grid-4 { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--bg-card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 16px 18px; box-shadow: var(--shadow);
+    }
+    .card-title {
+      font-size: 12px; color: var(--text-muted);
+      display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;
+    }
+    .big-num { font-size: 26px; font-weight: 700; line-height: 1.2; }
+    .meta { font-size: 12px; color: var(--text-muted); margin-top: 6px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .bar-bg { width: 100%; height: 7px; background: var(--border); border-radius: 99px; overflow: hidden; margin-top: 8px; }
+    .bar-fill { height: 100%; border-radius: 99px; background: var(--accent); transition: width 0.3s ease; }
+
+    .badge { display: inline-block; padding: 2px 9px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+    .badge.ok { background: rgba(34, 197, 94, 0.16); color: var(--ok); }
+    .badge.warn { background: rgba(245, 158, 11, 0.16); color: var(--warn); }
+    .badge.err { background: rgba(239, 68, 68, 0.16); color: var(--err); }
+    .badge.info { background: rgba(56, 189, 248, 0.16); color: var(--accent); }
+    .badge.purp { background: rgba(167, 139, 250, 0.16); color: var(--purp); }
+
+    .kv-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px 18px; margin-top: 10px; font-size: 13px; }
+    .kv-item span { color: var(--text-muted); display: block; font-size: 11px; }
+    .kv-item strong { font-weight: 600; }
+
+    .chart-wrap { position: relative; width: 100%; height: 210px; margin-top: 10px; }
+    canvas { width: 100%; height: 100%; display: block; }
+    .tooltip {
+      position: absolute; pointer-events: none; background: rgba(15, 23, 42, 0.94); color: #f8fafc;
+      border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 8px; padding: 6px 10px; font-size: 12px; display: none; z-index: 10;
+    }
+
+    .api-form { display: none; margin-top: 12px; padding: 14px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border); }
+    .api-form.open { display: block; }
+    .form-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+    @media (max-width: 860px) { .form-grid { grid-template-columns: repeat(2, 1fr); } }
+    .field label { display: block; font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
+    .field input, .field select {
+      width: 100%; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--bg-card); color: var(--text); font-size: 13px;
+    }
+    .api-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 12px; }
+    @media (max-width: 860px) { .api-cards { grid-template-columns: 1fr; } }
+    .api-card { padding: 14px; border-radius: 12px; background: var(--bg); border: 1px solid var(--border); }
+    .empty { text-align: center; color: var(--text-muted); padding: 20px; font-size: 13px; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <div class="brand">
+      <div id="statusPulse" class="pulse"></div>
+      <div>
+        <h1>网络纯净度 & API 费用监控</h1>
+        <div class="sub" id="proxyInfo">正在自动识别本地代理端口...</div>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn primary" onclick="refreshIp()">重新检测 IP 纯净度</button>
+      <button class="btn" onclick="toggleTheme()" id="themeBtn">浅色模式</button>
+    </div>
+  </div>
+
+  <!-- MODULE 1: IP PURITY & GOOGLE 1S LATENCY / JITTER -->
+  <div class="section-label">一、IP 纯净度 · 精细地区 · 谷歌每秒延迟与波动</div>
+
+  <div class="grid-2">
+    <!-- IP Purity & Town Location -->
+    <div class="card">
+      <div class="card-title">
+        <span>出口 IP 纯净性 & 精细地区</span>
+        <span id="purityBadge" class="badge info">检测中</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;">
+        <div class="big-num" id="exitIp">-</div>
+        <div style="font-size:14px;font-weight:700;" id="riskScoreText">风险评分 - / 100</div>
+      </div>
+      <div class="bar-bg"><div id="riskBar" class="bar-fill" style="width:0%;"></div></div>
+      <div class="kv-grid">
+        <div class="kv-item" style="grid-column:span 2;">
+          <span>精确归属地（国家 · 省/州 · 市 · 区/镇）</span>
+          <strong id="fullLoc" style="color:var(--accent);">-</strong>
+        </div>
+        <div class="kv-item">
+          <span>IP 类型 / 属性</span>
+          <strong id="ipType">-</strong>
+        </div>
+        <div class="kv-item">
+          <span>邮编 / 代理标记</span>
+          <strong id="zipProxy">-</strong>
+        </div>
+        <div class="kv-item">
+          <span>运营商 (ISP)</span>
+          <strong id="isp">-</strong>
+        </div>
+        <div class="kv-item">
+          <span>ASN 归属</span>
+          <strong id="asn">-</strong>
+        </div>
+      </div>
+      <div class="meta" style="margin-top:10px;">
+        <span id="ipCheckedAt">检测时间: -</span>
+      </div>
+    </div>
+
+    <!-- Google 1s Real-time Test & Jitter -->
+    <div class="card">
+      <div class="card-title">
+        <span>Google 每秒实时测试（延迟 & 波动 Jitter）</span>
+        <span id="gBadge" class="badge ok">1s 实时</span>
+      </div>
+      <div class="grid-4" style="margin-bottom:8px;gap:8px;">
+        <div style="padding:10px;border-radius:10px;background:var(--bg);border:1px solid var(--border);">
+          <div style="font-size:11px;color:var(--text-muted);">当前延迟</div>
+          <div style="font-size:20px;font-weight:700;color:var(--accent);" id="gMs">- ms</div>
+        </div>
+        <div style="padding:10px;border-radius:10px;background:var(--bg);border:1px solid var(--border);">
+          <div style="font-size:11px;color:var(--text-muted);">延迟波动 (Jitter)</div>
+          <div style="font-size:20px;font-weight:700;color:var(--purp);" id="gJitter">±0 ms</div>
+        </div>
+        <div style="padding:10px;border-radius:10px;background:var(--bg);border:1px solid var(--border);">
+          <div style="font-size:11px;color:var(--text-muted);">平均延迟</div>
+          <div style="font-size:20px;font-weight:700;" id="gAvg">- ms</div>
+        </div>
+        <div style="padding:10px;border-radius:10px;background:var(--bg);border:1px solid var(--border);">
+          <div style="font-size:11px;color:var(--text-muted);">稳定率</div>
+          <div style="font-size:20px;font-weight:700;color:var(--ok);" id="gUptime">- %</div>
+        </div>
+      </div>
+      <div class="chart-wrap" style="height:155px;">
+        <canvas id="gChart"></canvas>
+        <div class="tooltip" id="gTip"></div>
+      </div>
+      <div class="meta">
+        <span id="gRange">最小 - ms / 最大 - ms</span>
+        <span id="gLoss">丢包率 0%</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODULE 2: TODAY TOKEN / RMB COST & API MANAGER -->
+  <div class="section-label">二、今日 Token 费用折合人民币 & API 余额管理</div>
+
+  <!-- Today Token & RMB Card -->
+  <div class="card" style="margin-bottom:14px;">
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;">
+      <div>
+        <div style="font-size:15px;font-weight:600;">今日 Token 消耗与费用折算（自动读取本地日志）</div>
+        <div style="font-size:12px;color:var(--text-muted);">自动统计本机 Antigravity 今日对话次数与输入/缓存/输出 Token，按参考单价实时折合人民币</div>
+      </div>
+      <button class="btn" onclick="toggleTokForm()">单价/汇率设置</button>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:10px;">
+      <div class="big-num" style="color:var(--ok);" id="tokMain">今日 0 次对话 · 0 Tokens（约 ¥0.00）</div>
+      <div style="font-size:13px;color:var(--text-muted);" id="tokSub">-</div>
+    </div>
+    <div class="meta" style="margin-top:8px;" id="tokDetail">
+      <span>今日明细: -</span>
+      <span>历史累计: -</span>
+    </div>
+
+    <div id="tokForm" class="api-form">
+      <div class="form-grid">
+        <div class="field"><label>输入价 ($/百万Token)</label><input id="fInR" type="number" step="0.1" value="2.0" /></div>
+        <div class="field"><label>缓存价 ($/百万Token)</label><input id="fCaR" type="number" step="0.05" value="0.2" /></div>
+        <div class="field"><label>输出价 ($/百万Token)</label><input id="fOuR" type="number" step="0.5" value="12.0" /></div>
+        <div class="field"><label>美元兑人民币汇率</label><input id="fFx" type="number" step="0.01" value="7.25" /></div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
+        <button class="btn" onclick="toggleTokForm()">取消</button>
+        <button class="btn primary" onclick="saveTokPricing()">保存并重算</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- API Manager Card -->
+  <div class="card">
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
+      <div>
+        <div style="font-size:15px;font-weight:600;">API 账号与余额监控（本地永久记忆）</div>
+        <div style="font-size:12px;color:var(--text-muted);">支持 DeepSeek 官方自动查余额、蚂蚁数科 MaaS / OpenAI 兼容自动测活，Key 仅保存在本地</div>
+      </div>
+      <div class="actions">
+        <button class="btn" onclick="refreshApis()">刷新余额</button>
+        <button class="btn primary" onclick="toggleApiForm()">+ 添加 API</button>
+      </div>
+    </div>
+
+    <div id="apiForm" class="api-form">
+      <div class="form-grid">
+        <div class="field"><label>名称</label><input id="fName" type="text" value="DeepSeek 主号" /></div>
+        <div class="field">
+          <label>类型</label>
+          <select id="fProv" onchange="onProvChange()">
+            <option value="deepseek">DeepSeek 官方（自动查余额）</option>
+            <option value="antdigital">蚂蚁数科 MaaS / OpenAI 兼容（自动测活）</option>
+            <option value="custom">自定义手动记录</option>
+          </select>
+        </div>
+        <div class="field"><label>API Key (sk-...)</label><input id="fKey" type="password" placeholder="sk-..." /></div>
+        <div class="field"><label>预算总额（用于算使用率）</label><input id="fBudget" type="number" step="0.01" value="50" /></div>
+      </div>
+      <div class="form-grid" style="margin-top:10px;">
+        <div class="field" id="epWrap"><label>查询接口（自动填充）</label><input id="fEp" type="text" value="https://api.deepseek.com/user/balance" /></div>
+        <div class="field" id="remWrap" style="display:none;"><label>当前剩余额度</label><input id="fRem" type="number" step="0.01" placeholder="如 50" /></div>
+        <div class="field">
+          <label>币种</label>
+          <select id="fCur"><option value="CNY">CNY (¥)</option><option value="USD">USD ($)</option></select>
+        </div>
+        <div class="field" style="display:flex;align-items:flex-end;">
+          <label style="display:flex;align-items:center;gap:6px;margin-bottom:8px;cursor:pointer;">
+            <input id="fProxy" type="checkbox" style="width:auto;" /> 走本地代理
+          </label>
+        </div>
+        <div class="field" style="display:flex;align-items:flex-end;justify-content:flex-end;gap:8px;">
+          <button class="btn" onclick="toggleApiForm()">取消</button>
+          <button class="btn primary" onclick="saveApi()">保存并记忆</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="apiCards" class="api-cards">
+      <div class="empty" style="grid-column:1/-1;">暂未添加 API，点击右上角「+ 添加 API」开始记录</div>
+    </div>
+  </div>
+</div>
+
+<script>
+  let gHistory = [];
+  let latestTok = null;
+
+  function applyTheme(t) {
+    document.documentElement.setAttribute('data-theme', t);
+    localStorage.setItem('net_api_theme', t);
+    document.getElementById('themeBtn').textContent = t === 'dark' ? '浅色模式' : '深色模式';
+    drawGoogleChart();
+  }
+  function toggleTheme() { applyTheme((document.documentElement.getAttribute('data-theme') || 'dark') === 'dark' ? 'light' : 'dark'); }
+  applyTheme(localStorage.getItem('net_api_theme') || 'dark');
+
+  function fmtTok(n) {
+    n = Number(n || 0);
+    if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';
+    if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
+    return String(n);
+  }
+
+  async function refreshIp() {
+    document.getElementById('purityBadge').textContent = '重新检测中...';
+    await fetch('/api/ip/refresh', { method: 'POST' });
+    setTimeout(fetchNetwork, 2000);
+  }
+
+  async function fetchNetwork() {
+    try {
+      const res = await fetch('/api/network');
+      const data = await res.json();
+      document.getElementById('proxyInfo').textContent =
+        data.proxy ? `已自动接入本地代理: ${data.proxy}` : '当前为本机直连模式（未检测到本地代理端口）';
+
+      const g = data.google || {};
+      const pulse = document.getElementById('statusPulse');
+      const gBadge = document.getElementById('gBadge');
+      pulse.className = g.ok ? 'pulse' : 'pulse err';
+      gBadge.className = g.ok ? 'badge ok' : 'badge err';
+      gBadge.textContent = g.ok ? `1s 实时 · ${g.ts || ''}` : '连接超时';
+
+      document.getElementById('gMs').textContent = g.ok ? `${g.ms} ms` : '超时';
+      document.getElementById('gJitter').textContent = `±${g.jitterMs || 0} ms`;
+      document.getElementById('gAvg').textContent = g.avgMs >= 0 ? `${g.avgMs} ms` : '-';
+      document.getElementById('gUptime').textContent = `${g.uptimePct || 0}%`;
+      document.getElementById('gRange').textContent = `最小 ${g.minMs >= 0 ? g.minMs : '-'} ms / 最大 ${g.maxMs >= 0 ? g.maxMs : '-'} ms`;
+      document.getElementById('gLoss').textContent = `丢包率 ${g.lossPct || 0}%`;
+      gHistory = g.history || [];
+      drawGoogleChart();
+
+      const ip = data.ip || {};
+      const pb = document.getElementById('purityBadge');
+      pb.className = 'badge ' + (ip.purityLevel || 'info');
+      pb.textContent = ip.purityLabel || '检测中';
+      if (ip.ok) {
+        document.getElementById('exitIp').textContent = ip.ip;
+        const rs = ip.riskScore >= 0 ? ip.riskScore : 0;
+        document.getElementById('riskScoreText').textContent = ip.riskScore >= 0 ? `风险分 ${rs} / 100` : '风险分 -';
+        const rb = document.getElementById('riskBar');
+        rb.style.width = `${Math.min(100, rs)}%`;
+        rb.style.background = rs >= 66 ? 'var(--err)' : (rs >= 41 ? 'var(--warn)' : 'var(--ok)');
+        document.getElementById('fullLoc').textContent = ip.fullLocation || '-';
+        document.getElementById('ipType').textContent = ip.ipType || '-';
+        document.getElementById('zipProxy').textContent = `${ip.zip || '无邮编'} · ${ip.isProxy ? '已标代理' : '未标代理'}`;
+        document.getElementById('isp').textContent = ip.isp || '-';
+        document.getElementById('asn').textContent = ip.asn || '-';
+        document.getElementById('ipCheckedAt').textContent = `上次检测: ${ip.checkedAt || '-'}`;
+      }
+    } catch {}
+  }
+
+  function drawGoogleChart() {
+    const canvas = document.getElementById('gChart');
+    const tip = document.getElementById('gTip');
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.parentElement.getBoundingClientRect();
+    canvas.width = rect.width * dpr; canvas.height = rect.height * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+
+    const w = rect.width, h = rect.height;
+    const pad = { top: 10, right: 12, bottom: 22, left: 42 };
+    const cw = w - pad.left - pad.right, ch = h - pad.top - pad.bottom;
+    ctx.clearRect(0, 0, w, h);
+
+    const st = getComputedStyle(document.documentElement);
+    const grid = st.getPropertyValue('--grid').trim();
+    const muted = st.getPropertyValue('--text-muted').trim();
+
+    if (!gHistory || gHistory.length < 2) {
+      ctx.fillStyle = muted; ctx.font = '12px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('正在每秒采样 Google 延迟...', w / 2, h / 2);
+      return;
+    }
+
+    let maxV = 100;
+    gHistory.forEach(p => { if (p.ok && p.ms > maxV) maxV = p.ms; });
+    maxV = Math.ceil(maxV * 1.15);
+
+    ctx.strokeStyle = grid; ctx.fillStyle = muted; ctx.font = '11px sans-serif'; ctx.textAlign = 'right';
+    for (let i = 0; i <= 3; i++) {
+      const y = pad.top + (ch / 3) * i;
+      ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(w - pad.right, y); ctx.stroke();
+      ctx.fillText(Math.round(maxV - (maxV / 3) * i), pad.left - 6, y + 4);
+    }
+
+    ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.beginPath();
+    let started = false;
+    gHistory.forEach((p, idx) => {
+      const x = pad.left + (cw * idx) / (gHistory.length - 1);
+      if (!p.ok || p.ms < 0) {
+        started = false;
+        ctx.fillStyle = '#ef4444'; ctx.fillRect(x - 1.5, pad.top + ch - 6, 3, 6);
+        return;
+      }
+      const y = pad.top + ch - (Math.min(p.ms, maxV) / maxV) * ch;
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    canvas.onmousemove = (e) => {
+      const br = canvas.getBoundingClientRect();
+      const mx = e.clientX - br.left;
+      if (mx < pad.left || mx > w - pad.right) { tip.style.display = 'none'; return; }
+      const idx = Math.round(((mx - pad.left) / cw) * (gHistory.length - 1));
+      const p = gHistory[Math.max(0, Math.min(gHistory.length - 1, idx))];
+      tip.innerHTML = `${p.ts}<br/><strong>${p.ok ? p.ms + ' ms' : '超时'}</strong>`;
+      tip.style.display = 'block';
+      tip.style.left = Math.min(w - 95, Math.max(6, mx + 10)) + 'px';
+      tip.style.top = '8px';
+    };
+    canvas.onmouseleave = () => { tip.style.display = 'none'; };
+  }
+
+  async function fetchTokens() {
+    try {
+      const res = await fetch('/api/tokens');
+      const s = await res.json();
+      if (!s || s.todayUserMsgs === undefined) return;
+      latestTok = s;
+      document.getElementById('tokMain').textContent =
+        `今日 ${s.todayUserMsgs} 次对话 · ${fmtTok(s.todayTotalTok)} Tokens（约 ¥${Number(s.todayCny || 0).toFixed(2)}）`;
+      document.getElementById('tokSub').textContent =
+        s.available ? `今日活跃会话 ${s.todayConvs} 个 · 调用 ${s.todayCalls} 次 · 更新 ${s.updatedAt}` : '未检测到本地 Antigravity 日志目录';
+      document.getElementById('tokDetail').innerHTML =
+        `<span>今日明细：输入 ${fmtTok(s.todayInTok)} / 缓存 ${fmtTok(s.todayCacheTok)} / 输出 ${fmtTok(s.todayOutTok)}</span>` +
+        `<span>历史累计：${s.totalUserMsgs} 次对话 · ${fmtTok(s.totalTok)} Tokens（约 ¥${Number(s.totalCny || 0).toFixed(2)}）</span>`;
+    } catch {}
+  }
+
+  function toggleTokForm() {
+    const f = document.getElementById('tokForm');
+    f.classList.toggle('open');
+    if (f.classList.contains('open') && latestTok) {
+      document.getElementById('fInR').value = latestTok.inputUsdPerM;
+      document.getElementById('fCaR').value = latestTok.cacheUsdPerM;
+      document.getElementById('fOuR').value = latestTok.outputUsdPerM;
+      document.getElementById('fFx').value = latestTok.usdToCny;
+    }
+  }
+  async function saveTokPricing() {
+    await fetch('/api/tokens', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        inputUsdPerM: parseFloat(document.getElementById('fInR').value || '2.0'),
+        cacheUsdPerM: parseFloat(document.getElementById('fCaR').value || '0.2'),
+        outputUsdPerM: parseFloat(document.getElementById('fOuR').value || '12.0'),
+        usdToCny: parseFloat(document.getElementById('fFx').value || '7.25')
+      })
+    });
+    toggleTokForm();
+    setTimeout(fetchTokens, 600);
+  }
+
+  function toggleApiForm() { document.getElementById('apiForm').classList.toggle('open'); }
+  function onProvChange() {
+    const p = document.getElementById('fProv').value;
+    document.getElementById('epWrap').style.display = p === 'custom' ? 'none' : 'block';
+    document.getElementById('remWrap').style.display = p === 'deepseek' ? 'none' : 'block';
+    if (p === 'deepseek') { document.getElementById('fEp').value = 'https://api.deepseek.com/user/balance'; document.getElementById('fName').value = 'DeepSeek 主号'; }
+    else if (p === 'antdigital') { document.getElementById('fEp').value = 'https://maas-api.antdigital.com/v1/models'; document.getElementById('fName').value = '蚂蚁数科 MaaS'; }
+  }
+  async function saveApi() {
+    const prov = document.getElementById('fProv').value;
+    const rem = document.getElementById('fRem').value;
+    const payload = {
+      name: document.getElementById('fName').value.trim() || 'API 账号',
+      provider: prov,
+      apiKey: document.getElementById('fKey').value.trim(),
+      budget: parseFloat(document.getElementById('fBudget').value || '0') || 0,
+      endpoint: document.getElementById('fEp').value.trim(),
+      currency: document.getElementById('fCur').value,
+      useProxy: document.getElementById('fProxy').checked,
+      lastBalance: (prov !== 'deepseek' && rem !== '') ? parseFloat(rem) : null
+    };
+    if ((prov === 'deepseek' || prov === 'antdigital') && !payload.apiKey) { alert('请填写 API Key'); return; }
+    const res = await fetch('/api/apis', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    if (!res.ok) { alert('保存失败: ' + await res.text()); return; }
+    document.getElementById('fKey').value = '';
+    toggleApiForm();
+    await fetchApis();
+    setTimeout(fetchApis, 1800);
+  }
+  async function updateBal(id, cur) {
+    const v = prompt('输入最新剩余额度（数字）：', cur !== null && cur !== undefined ? cur : '');
+    if (v === null || v.trim() === '') return;
+    const n = parseFloat(v); if (isNaN(n)) return;
+    await fetch('/api/apis/balance', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, lastBalance: n }) });
+    fetchApis();
+  }
+  async function delApi(id) {
+    if (!confirm('确定删除？')) return;
+    await fetch('/api/apis?id=' + encodeURIComponent(id), { method: 'DELETE' });
+    fetchApis();
+  }
+  async function refreshApis() { await fetch('/api/apis/refresh', { method: 'POST' }); setTimeout(fetchApis, 1800); }
+
+  async function fetchApis() {
+    try {
+      const list = await (await fetch('/api/apis')).json();
+      const el = document.getElementById('apiCards');
+      if (!list || !list.length) { el.innerHTML = '<div class="empty" style="grid-column:1/-1;">暂未添加 API，点击右上角「+ 添加 API」开始记录</div>'; return; }
+      el.innerHTML = list.map(a => {
+        const sym = a.currency === 'USD' ? '$' : '¥';
+        const bal = (a.lastBalance !== null && a.lastBalance !== undefined) ? `${sym}${Number(a.lastBalance).toFixed(2)}` : (a.provider === 'antdigital' ? '已测活' : '查询中...');
+        const pct = Number(a.usedPct || 0);
+        const cls = a.lastError ? 'err' : (a.isAvailable ? 'ok' : 'warn');
+        return `<div class="api-card">
+          <div class="card-title"><strong style="color:var(--text);font-size:14px;">${a.name}</strong>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <span class="badge ${cls}">${a.lastError ? '失败' : (a.isAvailable ? '可用' : '不可用')}</span>
+              ${a.provider !== 'deepseek' ? `<button class="btn" style="padding:2px 7px;font-size:11px;" onclick="updateBal('${a.id}', ${a.lastBalance ?? 'null'})">改余额</button>` : ''}
+              <button class="btn danger" style="padding:2px 7px;font-size:11px;" onclick="delApi('${a.id}')">删除</button>
+            </div>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:baseline;">
+            <div class="big-num" style="font-size:21px;color:var(--purp);">${bal}</div>
+            <div style="font-size:13px;font-weight:600;">${a.budget > 0 ? `已用 ${pct}%` : ''}</div>
+          </div>
+          <div class="bar-bg"><div class="bar-fill" style="width:${Math.min(100, pct)}%;background:var(--purp);"></div></div>
+          <div class="meta"><span>Key: ${a.maskedKey || '手动'}</span><span>${a.lastChecked || ''}</span></div>
+          ${a.lastError ? `<div style="font-size:11px;color:var(--err);margin-top:4px;">${a.lastError}</div>` : ''}
+        </div>`;
+      }).join('');
+    } catch {}
+  }
+
+  window.addEventListener('resize', drawGoogleChart);
+  fetchNetwork(); fetchTokens(); fetchApis();
+  setInterval(fetchNetwork, 1000);
+  setInterval(fetchTokens, 10000);
+  setInterval(fetchApis, 15000);
+</script>
+</body>
+</html>

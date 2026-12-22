@@ -1,0 +1,18 @@
+{
+  "webPort": 25776,
+  "proxyHost": "127.0.0.1",
+  "proxyPort": 0,
+  "autoDetectPorts": [7897, 7890, 7891, 10809, 10808],
+  "googleTestUrl": "https://www.gstatic.com/generate_204",
+  "googleIntervalMs": 1000,
+  "timeoutMs": 3500,
+  "ipCheckIntervalMinutes": 5,
+  "apiCheckIntervalMinutes": 5,
+  "highLatencyMs": 1200,
+  "maxHistoryPoints": 300,
+  "widget": {
+    "enabled": true,
+    "topMost": true,
+    "opacity": 0.92
+  }
+}
