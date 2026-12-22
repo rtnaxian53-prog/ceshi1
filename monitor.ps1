@@ -962,8 +962,55 @@ $pollTimer.Add_Tick({
                         $Entry.usedPct = if ($b -gt 0) { [Math]::Min(100, [Math]::Max(0, [Math]::Round((($b - $rem) / $b) * 100, 1))) } else { 0 }
                         $Entry.isAvailable = ($rem -gt 0 -or $b -eq 0); $Entry.lastError = ""; $res += $Entry; continue
                     }
-                    if ($Entry.provider -eq "antdigital") {
-                        $ep = if ($Entry.endpoint) { $Entry.endpoint } else { "https://maas-api.antdigital.com/v1/models" }
+                    if ($Entry.provider -eq "kimi") {
+                        $ep = if ($Entry.endpoint) { $Entry.endpoint } else { "https://api.moonshot.cn/v1/users/me/balance" }
+                        $r = $null
+                        try {
+                            $req = [System.Net.HttpWebRequest]::Create($ep)
+                            $req.Method = "GET"; $req.Timeout = 7000; $req.Headers.Add("Authorization", "Bearer $($Entry.apiKey)")
+                            if ($Entry.useProxy -and $ProxyUri) { $req.Proxy = New-Object System.Net.WebProxy($ProxyUri) }
+                            $r = $req.GetResponse()
+                            $sr = New-Object System.IO.StreamReader($r.GetResponseStream(), [System.Text.Encoding]::UTF8)
+                            $d = ($sr.ReadToEnd()) | ConvertFrom-Json; $sr.Close()
+                            if ($d.data -and $null -ne $d.data.available_balance) {
+                                $Entry.currency = "CNY"
+                                $Entry.lastBalance = [Math]::Round([double]$d.data.available_balance, 2)
+                                $Entry.isAvailable = ($Entry.lastBalance -gt 0)
+                                $b = [double]$Entry.budget
+                                $Entry.usedPct = if ($b -gt 0) { [Math]::Min(100, [Math]::Round(([Math]::Max(0, $b - $Entry.lastBalance) / $b) * 100, 1)) } else { 0 }
+                            } else { $Entry.isAvailable = $true }
+                            $Entry.lastError = ""
+                        } catch { $Entry.isAvailable = $false; $Entry.lastError = $_.Exception.Message } finally { if ($r) { $r.Dispose() } }
+                        $res += $Entry; continue
+                    }
+                    if ($Entry.provider -eq "gemini") {
+                        $ep = if ($Entry.endpoint) { $Entry.endpoint } else { "https://generativelanguage.googleapis.com/v1beta/models" }
+                        $r = $null
+                        try {
+                            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                            $req = [System.Net.HttpWebRequest]::Create($ep)
+                            $req.Method = "GET"; $req.Timeout = 7000; $req.Headers.Add("x-goog-api-key", "$($Entry.apiKey)")
+                            if ($Entry.useProxy -and $ProxyUri) { $req.Proxy = New-Object System.Net.WebProxy($ProxyUri) }
+                            $r = $req.GetResponse(); $sw.Stop()
+                            $sr = New-Object System.IO.StreamReader($r.GetResponseStream(), [System.Text.Encoding]::UTF8)
+                            $d = ($sr.ReadToEnd()) | ConvertFrom-Json; $sr.Close()
+                            $cnt = if ($d.models) { @($d.models).Count } else { 0 }
+                            $Entry.isAvailable = ($cnt -gt 0); $Entry.lastError = ""
+                            $Entry.lastChecked = "$nowStr (有效 · ${cnt}模型 · $($sw.ElapsedMilliseconds)ms)"
+                            $b = [double]$Entry.budget; $rem = if ($null -ne $Entry.lastBalance) { [double]$Entry.lastBalance } else { 0 }
+                            $Entry.usedPct = if ($b -gt 0 -and $null -ne $Entry.lastBalance) { [Math]::Min(100, [Math]::Max(0, [Math]::Round((($b - $rem) / $b) * 100, 1))) } else { 0 }
+                        } catch { $Entry.isAvailable = $false; $Entry.lastError = $_.Exception.Message } finally { if ($r) { $r.Dispose() } }
+                        $res += $Entry; continue
+                    }
+                    if ($Entry.provider -in @("antdigital", "openai", "grok", "minimax", "huawei")) {
+                        $defEp = switch ($Entry.provider) {
+                            "openai"     { "https://api.openai.com/v1/models" }
+                            "grok"       { "https://api.x.ai/v1/models" }
+                            "minimax"    { "https://api.minimaxi.com/v1/models" }
+                            "huawei"     { "https://api.modelarts-maas.com/v1/models" }
+                            default      { "https://maas-api.antdigital.com/v1/models" }
+                        }
+                        $ep = if ($Entry.endpoint) { $Entry.endpoint } else { $defEp }
                         $r = $null
                         try {
                             $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -973,7 +1020,7 @@ $pollTimer.Add_Tick({
                             $r = $req.GetResponse(); $sw.Stop()
                             $sr = New-Object System.IO.StreamReader($r.GetResponseStream(), [System.Text.Encoding]::UTF8)
                             $d = ($sr.ReadToEnd()) | ConvertFrom-Json; $sr.Close()
-                            $cnt = if ($d.data) { @($d.data).Count } else { 0 }
+                            $cnt = if ($d.data) { @($d.data).Count } else { 1 }
                             $Entry.isAvailable = ($cnt -gt 0); $Entry.lastError = ""
                             $Entry.lastChecked = "$nowStr (有效 · ${cnt}模型 · $($sw.ElapsedMilliseconds)ms)"
                             $b = [double]$Entry.budget; $rem = if ($null -ne $Entry.lastBalance) { [double]$Entry.lastBalance } else { 0 }

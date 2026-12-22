@@ -253,7 +253,7 @@
     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
       <div>
         <div style="font-size:15px;font-weight:600;">API 账号与余额监控（本地永久记忆）</div>
-        <div style="font-size:12px;color:var(--text-muted);">支持 DeepSeek 官方自动查余额、蚂蚁数科 MaaS / OpenAI 兼容自动测活，Key 仅保存在本地</div>
+        <div style="font-size:12px;color:var(--text-muted);">支持 DeepSeek / Kimi 自动查余额，GPT / Gemini / Grok / MiniMax / 华为云 / 蚂蚁数科 自动测活，Key 仅保存在本地</div>
       </div>
       <div class="actions">
         <button class="btn" onclick="refreshApis()">刷新余额</button>
@@ -268,7 +268,13 @@
           <label>类型</label>
           <select id="fProv" onchange="onProvChange()">
             <option value="deepseek">DeepSeek 官方（自动查余额）</option>
-            <option value="antdigital">蚂蚁数科 MaaS / OpenAI 兼容（自动测活）</option>
+            <option value="kimi">Kimi / 月之暗面（自动查余额）</option>
+            <option value="openai">OpenAI / GPT（自动测活）</option>
+            <option value="gemini">Google Gemini（自动测活）</option>
+            <option value="grok">xAI Grok（自动测活）</option>
+            <option value="minimax">MiniMax（自动测活）</option>
+            <option value="huawei">华为云 MaaS / 盘古（自动测活）</option>
+            <option value="antdigital">蚂蚁数科 MaaS（自动测活）</option>
             <option value="custom">自定义手动记录</option>
           </select>
         </div>
@@ -473,28 +479,44 @@
     setTimeout(fetchTokens, 600);
   }
 
+  const PROVIDER_PRESETS = {
+    deepseek:   { name: 'DeepSeek 官方',    ep: 'https://api.deepseek.com/user/balance',                  cur: 'CNY', proxy: false, autoBal: true  },
+    kimi:       { name: 'Kimi (月之暗面)',  ep: 'https://api.moonshot.cn/v1/users/me/balance',            cur: 'CNY', proxy: false, autoBal: true  },
+    openai:     { name: 'OpenAI GPT',       ep: 'https://api.openai.com/v1/models',                       cur: 'USD', proxy: true,  autoBal: false },
+    gemini:     { name: 'Google Gemini',    ep: 'https://generativelanguage.googleapis.com/v1beta/models',cur: 'USD', proxy: true,  autoBal: false },
+    grok:       { name: 'xAI Grok',         ep: 'https://api.x.ai/v1/models',                             cur: 'USD', proxy: true,  autoBal: false },
+    minimax:    { name: 'MiniMax',          ep: 'https://api.minimaxi.com/v1/models',                     cur: 'CNY', proxy: false, autoBal: false },
+    huawei:     { name: '华为云 MaaS',      ep: 'https://api.modelarts-maas.com/v1/models',               cur: 'CNY', proxy: false, autoBal: false },
+    antdigital: { name: '蚂蚁数科 MaaS',    ep: 'https://maas-api.antdigital.com/v1/models',              cur: 'CNY', proxy: false, autoBal: false },
+    custom:     { name: '自定义 API',       ep: '',                                                       cur: 'CNY', proxy: false, autoBal: false }
+  };
+
   function toggleApiForm() { document.getElementById('apiForm').classList.toggle('open'); }
   function onProvChange() {
     const p = document.getElementById('fProv').value;
+    const cfg = PROVIDER_PRESETS[p] || PROVIDER_PRESETS.custom;
     document.getElementById('epWrap').style.display = p === 'custom' ? 'none' : 'block';
-    document.getElementById('remWrap').style.display = p === 'deepseek' ? 'none' : 'block';
-    if (p === 'deepseek') { document.getElementById('fEp').value = 'https://api.deepseek.com/user/balance'; document.getElementById('fName').value = 'DeepSeek 主号'; }
-    else if (p === 'antdigital') { document.getElementById('fEp').value = 'https://maas-api.antdigital.com/v1/models'; document.getElementById('fName').value = '蚂蚁数科 MaaS'; }
+    document.getElementById('remWrap').style.display = cfg.autoBal ? 'none' : 'block';
+    document.getElementById('fName').value = cfg.name;
+    document.getElementById('fEp').value = cfg.ep;
+    document.getElementById('fCur').value = cfg.cur;
+    document.getElementById('fProxy').checked = cfg.proxy;
   }
   async function saveApi() {
     const prov = document.getElementById('fProv').value;
+    const cfg = PROVIDER_PRESETS[prov] || PROVIDER_PRESETS.custom;
     const rem = document.getElementById('fRem').value;
     const payload = {
-      name: document.getElementById('fName').value.trim() || 'API 账号',
+      name: document.getElementById('fName').value.trim() || cfg.name,
       provider: prov,
       apiKey: document.getElementById('fKey').value.trim(),
       budget: parseFloat(document.getElementById('fBudget').value || '0') || 0,
       endpoint: document.getElementById('fEp').value.trim(),
       currency: document.getElementById('fCur').value,
       useProxy: document.getElementById('fProxy').checked,
-      lastBalance: (prov !== 'deepseek' && rem !== '') ? parseFloat(rem) : null
+      lastBalance: (!cfg.autoBal && rem !== '') ? parseFloat(rem) : null
     };
-    if ((prov === 'deepseek' || prov === 'antdigital') && !payload.apiKey) { alert('请填写 API Key'); return; }
+    if (prov !== 'custom' && !payload.apiKey) { alert('请填写 API Key'); return; }
     const res = await fetch('/api/apis', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     if (!res.ok) { alert('保存失败: ' + await res.text()); return; }
     document.getElementById('fKey').value = '';
@@ -523,14 +545,15 @@
       if (!list || !list.length) { el.innerHTML = '<div class="empty" style="grid-column:1/-1;">暂未添加 API，点击右上角「+ 添加 API」开始记录</div>'; return; }
       el.innerHTML = list.map(a => {
         const sym = a.currency === 'USD' ? '$' : '¥';
-        const bal = (a.lastBalance !== null && a.lastBalance !== undefined) ? `${sym}${Number(a.lastBalance).toFixed(2)}` : (a.provider === 'antdigital' ? '已测活' : '查询中...');
+        const isAutoBal = (a.provider === 'deepseek' || a.provider === 'kimi');
+        const bal = (a.lastBalance !== null && a.lastBalance !== undefined) ? `${sym}${Number(a.lastBalance).toFixed(2)}` : (isAutoBal ? '查询中...' : '已测活');
         const pct = Number(a.usedPct || 0);
         const cls = a.lastError ? 'err' : (a.isAvailable ? 'ok' : 'warn');
         return `<div class="api-card">
           <div class="card-title"><strong style="color:var(--text);font-size:14px;">${a.name}</strong>
             <div style="display:flex;gap:6px;align-items:center;">
               <span class="badge ${cls}">${a.lastError ? '失败' : (a.isAvailable ? '可用' : '不可用')}</span>
-              ${a.provider !== 'deepseek' ? `<button class="btn" style="padding:2px 7px;font-size:11px;" onclick="updateBal('${a.id}', ${a.lastBalance ?? 'null'})">改余额</button>` : ''}
+              ${!isAutoBal ? `<button class="btn" style="padding:2px 7px;font-size:11px;" onclick="updateBal('${a.id}', ${a.lastBalance ?? 'null'})">改余额</button>` : ''}
               <button class="btn danger" style="padding:2px 7px;font-size:11px;" onclick="delApi('${a.id}')">删除</button>
             </div>
           </div>
