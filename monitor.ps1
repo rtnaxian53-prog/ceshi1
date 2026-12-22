@@ -345,7 +345,7 @@ function Get-LiveAgentProgress {
                 $isRun = $false
                 if ($lastObj.status -eq "RUNNING" -and $ageSec -lt 1800) { $isRun = $true }
                 elseif ($lastObj.type -in @("USER_INPUT", "GENERIC", "SYSTEM_MESSAGE") -and $ageSec -lt 600) { $isRun = $true }
-                elseif ($lastObj.type -eq "PLANNER_RESPONSE" -and $lastObj.status -ne "DONE" -and $ageSec -lt 600) { $isRun = $true }
+                elseif ($lastObj.type -eq "PLANNER_RESPONSE" -and ($lastObj.status -ne "DONE" -or ($lastObj.tool_calls -and @($lastObj.tool_calls).Count -gt 0)) -and $ageSec -lt 1800) { $isRun = $true }
                 if ($isRun) { $runningCount++ }
             }
         }
