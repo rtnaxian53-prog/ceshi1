@@ -30,6 +30,9 @@ function Classify-NetError([string]$ErrMsg, [string]$ProxyUri) {
             return @{ code = "PROXY_DOWN"; reason = "本地代理端口 ($pHost`:$pPort) 无响应"; explain = "本地代理软件（如 Clash）可能已关闭、崩溃或端口被修改，请检查代理软件是否正在运行。" }
         }
     }
+    if ($m -match 'sorry|风控|非 204') {
+        return @{ code = "GOOGLE_BLOCKED"; reason = "Google 拦截/风控验证或异常跳转"; explain = "Google 未返回正常的 204 状态码，可能是当前出口 IP 触发了 Google 人机验证（/sorry）或流量被劫持。" }
+    }
     if ($m -match 'HTTP\s*(\d{3})' -or $m -match '\((\d{3})\)') {
         $hc = $Matches[1]
         $exp = switch ($hc) {
@@ -127,18 +130,26 @@ function Load-TokenPricing {
 function Resolve-ProxyUri($Config) {
     $h = if ($Config.proxyHost) { $Config.proxyHost } else { "127.0.0.1" }
     if ([int]$Config.proxyPort -gt 0) { return "http://${h}:$($Config.proxyPort)" }
-    $ports = if ($Config.autoDetectPorts) { $Config.autoDetectPorts } else { @(7897, 7890, 7891, 10809, 10808) }
-    foreach ($pt in $ports) {
-        $tcp = $null
-        try {
-            $tcp = New-Object System.Net.Sockets.TcpClient
-            $iar = $tcp.BeginConnect($h, [int]$pt, $null, $null)
-            if ($iar.AsyncWaitHandle.WaitOne(200, $false) -and $tcp.Connected) {
-                $tcp.EndConnect($iar)
-                return "http://${h}:${pt}"
-            }
-        } catch {} finally { if ($tcp) { $tcp.Dispose() } }
-    }
+
+    # 1. Follow Windows System Proxy first (matches real browser behavior!)
+    try {
+        $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+        if ($reg -and [int]$reg.ProxyEnable -eq 1 -and -not [string]::IsNullOrWhiteSpace($reg.ProxyServer)) {
+            $ps = [string]$reg.ProxyServer
+            if ($ps -match 'https?=([^;]+)') { $ps = $Matches[1] }
+            elseif ($ps -match '^([^;=]+)$') { $ps = $Matches[1] }
+            if ($ps -and $ps -notmatch '^https?://') { $ps = "http://$ps" }
+            if ($ps) { return $ps }
+        }
+    } catch {}
+
+    # 2. If System Proxy is OFF, check if a TUN adapter (Clash Meta / Mihomo / Sing-box) is active -> use direct (system routing)
+    try {
+        $tun = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.Name -match 'Meta|Clash|Mihomo|Sing|TUN|Wintun' -or $_.InterfaceDescription -match 'Wintun|Meta Tunnel|Clash') } | Select-Object -First 1
+        if ($tun) { return "" }
+    } catch {}
+
+    # 3. Otherwise stay Direct so it matches browser (if browser can't reach Google, robot turns RED immediately!)
     return ""
 }
 
@@ -150,18 +161,34 @@ $googleProbeBlock = {
     try {
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $req = [System.Net.HttpWebRequest]::Create($Url)
-        $req.Method = "HEAD"
+        $req.Method = "GET"
         $req.Timeout = [int]$TimeoutMs
         $req.ReadWriteTimeout = [int]$TimeoutMs
         $req.AllowAutoRedirect = $false
         $req.KeepAlive = $false
-        $req.UserAgent = "NetApiMonitor/1.0"
-        if ($ProxyUri) { $req.Proxy = New-Object System.Net.WebProxy($ProxyUri) }
+        $req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        if ($ProxyUri) {
+            $req.Proxy = New-Object System.Net.WebProxy($ProxyUri)
+        } else {
+            # Explicitly bypass stale proxies when System Proxy is OFF
+            $req.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
+        }
         $resp = $req.GetResponse()
         $sw.Stop()
         $code = [int]$resp.StatusCode
-        if ($code -ge 200 -and $code -lt 400) { $ok = $true; $ms = [int]$sw.ElapsedMilliseconds }
-        else { $err = "HTTP $code" }
+        $expect204 = ($Url -match 'generate_204')
+        if ($expect204) {
+            if ($code -eq 204) {
+                $ok = $true; $ms = [int]$sw.ElapsedMilliseconds
+            } else {
+                $loc = [string]$resp.Headers["Location"]
+                $err = if ($loc -match 'sorry') { "HTTP $code (Google 触发风控验证 /sorry)" } else { "HTTP $code (非 204 响应，可能被劫持或拦截 $loc)" }
+            }
+        } elseif ($code -ge 200 -and $code -lt 300) {
+            $ok = $true; $ms = [int]$sw.ElapsedMilliseconds
+        } else {
+            $err = "HTTP $code"
+        }
     } catch {
         $err = $_.Exception.Message
     } finally { if ($resp) { $resp.Dispose() } }
@@ -1179,6 +1206,8 @@ $gTimer.Add_Tick({
         }
     }
     if ($st.GBusy) { return }
+    # Refresh system proxy dynamically so toggling System Proxy takes effect within 1 second
+    $shared.ProxyUri = Resolve-ProxyUri $cfg
     $st.GBusy = $true
     $ps = [powershell]::Create()
     [void]$ps.AddScript($googleProbeBlock).AddArgument($cfg.googleTestUrl).AddArgument($shared.ProxyUri).AddArgument($cfg.timeoutMs)
