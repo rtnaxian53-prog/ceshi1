@@ -118,6 +118,17 @@
     @media (max-width: 860px) { .api-cards { grid-template-columns: 1fr; } }
     .api-card { padding: 14px; border-radius: 12px; background: var(--bg); border: 1px solid var(--border); }
     .empty { text-align: center; color: var(--text-muted); padding: 20px; font-size: 13px; }
+    .table-wrap { overflow-x: auto; margin-top: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--text-muted); font-weight: 600; font-size: 12px; }
+    tr:last-child td { border-bottom: none; }
+    .code-tag { font-family: Consolas, monospace; font-size: 12px; padding: 2px 6px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); white-space: nowrap; }
+    .log-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+    .log-toolbar select, .log-toolbar input {
+      padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--text); font-size: 13px;
+    }
   </style>
 </head>
 <body>
@@ -321,6 +332,47 @@
 
     <div id="apiCards" class="api-cards">
       <div class="empty" style="grid-column:1/-1;">暂未添加 API，点击右上角「+ 添加 API」开始记录</div>
+    </div>
+  </div>
+
+  <!-- MODULE 3: DISCONNECT & ERROR LOG QUERY -->
+  <div class="section-label">三、代理与网络掉线日志查询（时间 · 报错代码 · 中文原因说明）</div>
+  <div class="card">
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
+      <div>
+        <div style="font-size:15px;font-weight:600;">掉线与异常事件日志 <span id="logCountBadge" class="badge info" style="margin-left:6px;">0 条</span></div>
+        <div style="font-size:12px;color:var(--text-muted);">自动记录本地代理断开（PROXY_DOWN）、节点超时（TIMEOUT）、TLS/DNS 异常、HTTP 错误码与恢复耗时</div>
+      </div>
+      <div class="actions">
+        <a class="btn" href="/api/logs/export" download>导出 CSV</a>
+        <button class="btn danger" onclick="clearLogs()">清空日志</button>
+      </div>
+    </div>
+    <div class="log-toolbar">
+      <select id="logLevelFilter" onchange="fetchLogs()">
+        <option value="ALL">全部级别</option>
+        <option value="ERROR">仅看掉线报错 (ERROR)</option>
+        <option value="WARN">仅看警告 (WARN)</option>
+        <option value="INFO">仅看恢复/系统 (INFO)</option>
+      </select>
+      <input id="logSearchInput" type="text" placeholder="搜索时间、报错代码（如 TIMEOUT / PROXY_DOWN / 502）或原因..." style="flex:1;min-width:220px;" oninput="fetchLogs()" />
+      <button class="btn" onclick="fetchLogs()">刷新日志</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:155px;">时间</th>
+            <th style="width:72px;">级别</th>
+            <th style="width:120px;">报错代码</th>
+            <th style="width:180px;">原因</th>
+            <th>中文说明 & 原始详情</th>
+          </tr>
+        </thead>
+        <tbody id="logsBody">
+          <tr><td colspan="5" class="empty">暂无掉线日志</td></tr>
+        </tbody>
+      </table>
     </div>
   </div>
 </div>
@@ -610,11 +662,44 @@
     } catch {}
   }
 
+  async function fetchLogs() {
+    try {
+      const lvl = document.getElementById('logLevelFilter').value;
+      const q = document.getElementById('logSearchInput').value.trim();
+      const url = `/api/logs?level=${encodeURIComponent(lvl)}&q=${encodeURIComponent(q)}`;
+      const list = await (await fetch(url)).json();
+      document.getElementById('logCountBadge').textContent = `${list.length} 条`;
+      const tbody = document.getElementById('logsBody');
+      if (!list || !list.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="empty">没有匹配的日志记录</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.map(l => {
+        const cls = l.level === 'ERROR' ? 'err' : (l.level === 'WARN' ? 'warn' : 'ok');
+        const rawHtml = l.detail ? `<div style="font-size:11px;color:var(--text-muted);margin-top:3px;word-break:break-all;">原始信息: ${String(l.detail).replace(/</g,'&lt;')}</div>` : '';
+        return `<tr>
+          <td style="white-space:nowrap;">${l.time || '-'}</td>
+          <td><span class="badge ${cls}">${l.level}</span></td>
+          <td><span class="code-tag">${l.code || '-'}</span></td>
+          <td><strong>${l.reason || '-'}</strong></td>
+          <td><div>${l.explain || '-'}</div>${rawHtml}</td>
+        </tr>`;
+      }).join('');
+    } catch {}
+  }
+
+  async function clearLogs() {
+    if (!confirm('确定清空所有历史掉线日志？')) return;
+    await fetch('/api/logs/clear', { method: 'POST' });
+    fetchLogs();
+  }
+
   window.addEventListener('resize', drawGoogleChart);
-  fetchNetwork(); fetchTokens(); fetchApis();
+  fetchNetwork(); fetchTokens(); fetchApis(); fetchLogs();
   setInterval(fetchNetwork, 1000);
   setInterval(fetchTokens, 10000);
   setInterval(fetchApis, 15000);
+  setInterval(fetchLogs, 5000);
 </script>
 </body>
 </html>

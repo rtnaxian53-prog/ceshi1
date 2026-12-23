@@ -12,7 +12,70 @@ if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Fo
 $ApiKeysPath   = Join-Path $DataDir "api_keys.json"
 $TokenCfgPath  = Join-Path $DataDir "token_pricing.json"
 $WidgetPosPath = Join-Path $DataDir "widget_pos.json"
+$LogFilePath   = Join-Path $DataDir "disconnect_logs.jsonl"
 $DashboardPath = Join-Path $PSScriptRoot "dashboard.html"
+
+function Classify-NetError([string]$ErrMsg, [string]$ProxyUri) {
+    $m = if ($ErrMsg) { $ErrMsg } else { "" }
+    # Check if local proxy port itself is unreachable
+    if ($ProxyUri -match 'http://([^:]+):(\d+)') {
+        $pHost = $Matches[1]; $pPort = [int]$Matches[2]
+        $tcp = $null; $pAlive = $false
+        try {
+            $tcp = New-Object System.Net.Sockets.TcpClient
+            $iar = $tcp.BeginConnect($pHost, $pPort, $null, $null)
+            if ($iar.AsyncWaitHandle.WaitOne(250, $false) -and $tcp.Connected) { $tcp.EndConnect($iar); $pAlive = $true }
+        } catch {} finally { if ($tcp) { $tcp.Dispose() } }
+        if (-not $pAlive) {
+            return @{ code = "PROXY_DOWN"; reason = "本地代理端口 ($pHost`:$pPort) 无响应"; explain = "本地代理软件（如 Clash）可能已关闭、崩溃或端口被修改，请检查代理软件是否正在运行。" }
+        }
+    }
+    if ($m -match 'HTTP\s*(\d{3})' -or $m -match '\((\d{3})\)') {
+        $hc = $Matches[1]
+        $exp = switch ($hc) {
+            "403" { "目标服务器拒绝访问（403），可能是当前出口 IP 被目标站点风控拦截。" }
+            "407" { "本地代理需要账号密码认证（407），请检查代理客户端认证设置。" }
+            "429" { "请求过于频繁被限流（429），建议适当调大检测间隔或更换节点。" }
+            "500" { "代理上游或目标服务器内部错误（500）。" }
+            "502" { "网关错误（502 Bad Gateway），代理节点到目标网站之间链路异常。" }
+            "503" { "服务暂时不可用（503），代理节点可能过载或正在重启。" }
+            "504" { "网关超时（504 Gateway Timeout），代理节点转发请求超时。" }
+            default { "目标服务器返回异常状态码 HTTP $hc。" }
+        }
+        return @{ code = "HTTP_$hc"; reason = "HTTP $hc 异常响应"; explain = $exp }
+    }
+    if ($m -match '超时|timed?\s*out|Timeout') {
+        return @{ code = "TIMEOUT"; reason = "代理节点请求超时"; explain = "请求在设定时间内未收到回复，通常是当前代理节点拥堵、高丢包、线路断流或本机断网。" }
+    }
+    if ($m -match 'SSL|TLS|安全通道|trust|certificate|handshake') {
+        return @{ code = "TLS_ERROR"; reason = "SSL/TLS 加密握手失败"; explain = "HTTPS 握手中断，常见于节点被干扰阻断、代理协议异常或系统时间不准确。" }
+    }
+    if ($m -match '解析|resolve|NameResolutionFailure|DNS') {
+        return @{ code = "DNS_ERROR"; reason = "DNS 域名解析失败"; explain = "无法解析目标域名，请检查本机网络连接或代理软件的 DNS 配置。" }
+    }
+    if ($m -match '重置|关闭|reset|closed|aborted|强制关闭') {
+        return @{ code = "NET_RESET"; reason = "网络连接被中途重置"; explain = "TCP 连接被对端或中间网络强制断开，常见于切换节点、热点波动或防火墙干扰。" }
+    }
+    if ($m -match '无法连接|refused|unreachable|ConnectFailure') {
+        return @{ code = "CONN_FAIL"; reason = "无法建立网络连接"; explain = "无法连接到代理端口或远程服务器，请检查本机 Wi-Fi/热点和代理客户端状态。" }
+    }
+    return @{ code = "NET_ERROR"; reason = "网络连通异常"; explain = "发生未分类网络错误，请查看右侧原始报错详情。" }
+}
+
+function Load-Logs {
+    $list = New-Object System.Collections.ArrayList
+    if (Test-Path $LogFilePath) {
+        try {
+            $lines = Get-Content -Path $LogFilePath -Tail 500 -Encoding UTF8 -ErrorAction SilentlyContinue
+            foreach ($l in $lines) {
+                if (-not [string]::IsNullOrWhiteSpace($l)) {
+                    try { [void]$list.Add(($l | ConvertFrom-Json)) } catch {}
+                }
+            }
+        } catch {}
+    }
+    return ,$list
+}
 
 function Load-Config {
     if (-not (Test-Path $ConfigPath)) { throw "Config not found: $ConfigPath" }
@@ -446,6 +509,7 @@ $shared = [hashtable]::Synchronized(@{
     GoogleSummaryJson = '{"ok":false,"ms":-1,"avgMs":-1,"minMs":-1,"maxMs":-1,"jitterMs":0,"uptimePct":0,"lossPct":0,"history":[]}'
     IpPurityJson      = '{"ok":false,"purityLabel":"正在检测 IP 纯净度...","purityLevel":"info"}'
     ApiEntries        = (Load-ApiEntries)
+    Logs              = (Load-Logs)
     TokenPricing      = (Load-TokenPricing)
     TokenStatsJson    = '{}'
     AgentProgressJson = '{"available":false,"state":"none","label":"","updatedAt":""}'
@@ -454,7 +518,26 @@ $shared = [hashtable]::Synchronized(@{
     TriggerTokenScan  = $true
     ApiKeysPath       = $ApiKeysPath
     TokenCfgPath      = $TokenCfgPath
+    LogFilePath       = $LogFilePath
 })
+
+function Add-DisconnectLog([string]$Level, [string]$Code, [string]$Reason, [string]$Explain, [string]$RawDetail) {
+    $entry = [PSCustomObject]@{
+        time    = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        level   = $Level
+        code    = $Code
+        reason  = $Reason
+        explain = $Explain
+        detail  = $RawDetail
+    }
+    [System.Threading.Monitor]::Enter($shared.SyncRoot)
+    try {
+        if ($null -eq $shared.Logs) { $shared.Logs = New-Object System.Collections.ArrayList }
+        [void]$shared.Logs.Add($entry)
+        while ($shared.Logs.Count -gt 500) { $shared.Logs.RemoveAt(0) }
+    } finally { [System.Threading.Monitor]::Exit($shared.SyncRoot) }
+    try { Add-Content -Path $LogFilePath -Value ($entry | ConvertTo-Json -Compress) -Encoding UTF8 } catch {}
+}
 
 # Embedded HTTP Server Runspace
 $webPort = if ($cfg.webPort -gt 0) { [int]$cfg.webPort } else { 25776 }
@@ -601,6 +684,52 @@ $httpPs = [powershell]::Create()
                     Save-Apis $Shared.ApiEntries $Shared.ApiKeysPath
                 } finally { [System.Threading.Monitor]::Exit($Shared.SyncRoot) }
                 $body = '{"ok":true}'
+            }
+            elseif ($path -eq "/api/logs" -and $req.HttpMethod -eq "GET") {
+                $lvl = $req.QueryString["level"]
+                $q   = $req.QueryString["q"]
+                $out = @()
+                [System.Threading.Monitor]::Enter($Shared.SyncRoot)
+                try {
+                    if ($null -ne $Shared.Logs) {
+                        for ($i = $Shared.Logs.Count - 1; $i -ge 0; $i--) {
+                            $item = $Shared.Logs[$i]
+                            if ($lvl -and $lvl -ne "ALL" -and $item.level -ne $lvl) { continue }
+                            if ($q) {
+                                $hay = "$($item.time) $($item.code) $($item.reason) $($item.explain) $($item.detail)"
+                                if ($hay -notlike "*$q*") { continue }
+                            }
+                            $out += $item
+                            if ($out.Count -ge 200) { break }
+                        }
+                    }
+                } finally { [System.Threading.Monitor]::Exit($Shared.SyncRoot) }
+                $body = if ($out.Count -eq 0) { "[]" } elseif ($out.Count -eq 1) { "[" + ($out[0] | ConvertTo-Json -Compress) + "]" } else { ($out | ConvertTo-Json -Compress) }
+            }
+            elseif ($path -eq "/api/logs/clear" -and $req.HttpMethod -eq "POST") {
+                [System.Threading.Monitor]::Enter($Shared.SyncRoot)
+                try {
+                    if ($null -ne $Shared.Logs) { $Shared.Logs.Clear() }
+                    Set-Content -Path $Shared.LogFilePath -Value "" -Encoding UTF8
+                } finally { [System.Threading.Monitor]::Exit($Shared.SyncRoot) }
+                $body = '{"ok":true}'
+            }
+            elseif ($path -eq "/api/logs/export" -and $req.HttpMethod -eq "GET") {
+                $contentType = "text/csv; charset=utf-8"
+                $resp.AddHeader("Content-Disposition", "attachment; filename=disconnect-logs.csv")
+                $sb = New-Object System.Text.StringBuilder
+                [void]$sb.AppendLine("时间,级别,错误代码,原因,说明,原始详情")
+                [System.Threading.Monitor]::Enter($Shared.SyncRoot)
+                try {
+                    if ($null -ne $Shared.Logs) {
+                        for ($i = $Shared.Logs.Count - 1; $i -ge 0; $i--) {
+                            $l = $Shared.Logs[$i]
+                            $esc = { param($s) '"' + (([string]$s) -replace '"', '""') + '"' }
+                            [void]$sb.AppendLine("$(& $esc $l.time),$(& $esc $l.level),$(& $esc $l.code),$(& $esc $l.reason),$(& $esc $l.explain),$(& $esc $l.detail)")
+                        }
+                    }
+                } finally { [System.Threading.Monitor]::Exit($Shared.SyncRoot) }
+                $body = $sb.ToString()
             }
             elseif ($path -eq "/api/apis/refresh" -and $req.HttpMethod -eq "POST") {
                 $Shared.TriggerApiRefresh = $true
@@ -997,6 +1126,11 @@ $st = @{
     ApiJob = $null; ApiHandle = $null; ApiBusy = $false; LastApi = [DateTime]::MinValue
     LastTok = [DateTime]::MinValue
     MaxPts = if ($cfg.maxHistoryPoints -gt 20) { [int]$cfg.maxHistoryPoints } else { 300 }
+    IsDown = $false
+    DownSince = [DateTime]::MinValue
+    LastErrCode = ""
+    LastErrLogAt = [DateTime]::MinValue
+    ConsecFails = 0
 }
 
 $itemExit.Add_Click({
@@ -1109,6 +1243,33 @@ $pollTimer.Add_Tick({
                 $peekState.StatusClr = if (-not $pt.ok) { $clrErr } elseif ($highLat) { $clrWarn } else { [System.Drawing.Color]::FromArgb(61, 220, 132) }
                 $peekState.BadgeTxt = if (-not $pt.ok) { "离线" } else { "$($pt.ms)ms" }
                 & $requestPeekRedraw
+
+                # Disconnect / Recovery structured logging with Chinese error code explanations
+                if (-not $pt.ok) {
+                    $st.ConsecFails++
+                    $cl = Classify-NetError $pt.err $shared.ProxyUri
+                    if (-not $st.IsDown -and $st.ConsecFails -ge 2) {
+                        $st.IsDown = $true
+                        $st.DownSince = Get-Date
+                        $st.LastErrCode = $cl.code
+                        $st.LastErrLogAt = Get-Date
+                        Add-DisconnectLog "ERROR" $cl.code $cl.reason $cl.explain $pt.err
+                    } elseif ($st.IsDown) {
+                        if ($cl.code -ne $st.LastErrCode -or (((Get-Date) - $st.LastErrLogAt).TotalSeconds -ge 60)) {
+                            $st.LastErrCode = $cl.code
+                            $st.LastErrLogAt = Get-Date
+                            Add-DisconnectLog "ERROR" $cl.code $cl.reason $cl.explain $pt.err
+                        }
+                    }
+                } else {
+                    if ($st.IsDown) {
+                        $durSec = [int][Math]::Round(((Get-Date) - $st.DownSince).TotalSeconds)
+                        Add-DisconnectLog "INFO" "RECOVERED" "代理与网络已恢复正常" "本次掉线持续约 ${durSec} 秒，当前 Google 延迟 $($pt.ms) ms。" "ok ($($pt.ms)ms)"
+                        $st.IsDown = $false
+                        $st.LastErrCode = ""
+                    }
+                    $st.ConsecFails = 0
+                }
             }
         } catch {} finally {
             if ($st.GJob) { $st.GJob.Dispose() }
@@ -1314,6 +1475,7 @@ $pollTimer.Add_Tick({
     }
 })
 
+Add-DisconnectLog "INFO" "STARTUP" "监控服务已启动" "开始每秒检测境外 Google 连通性，并自动记录代理/网络掉线原因与报错代码。" "proxy=$($shared.ProxyUri)"
 $pollTimer.Start()
 $gTimer.Start()
 
