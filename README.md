@@ -2,7 +2,10 @@
 
 一款面向 Windows 10/11 的轻量级 **网络纯净度监控 + 境外 Google 每秒延迟波动 + 多平台 API 余额与 Token 费用统计 + 掉线日志排障** 工具，并附带可贴边隐藏的 **桌面悬浮提示板 & 安卓小绿人挂件**。
 
-> **纯 Windows 原生 PowerShell + .NET 实现，零外部依赖**（无需安装 Python、Node.js 或 Docker），整个项目打包后仅 ~36 KB，解压双击即可运行。
+> **纯 Windows 原生 PowerShell + .NET 实现，零外部依赖**（无需安装 Python、Node.js 或 Docker），整个安装包仅 ~36 KB，解压双击即可运行。
+
+### 立即下载（Windows 10 / 11 免安装版）
+- **一键下载安装包**：[NetApiMonitor-Windows.zip](https://github.com/rtnaxian53-prog/ceshi1/raw/main/release/NetApiMonitor-Windows.zip)（下载后解压，双击 **`启动监控.bat`** 即可直接运行）
 
 ---
 
